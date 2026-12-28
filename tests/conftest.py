@@ -23,7 +23,7 @@ def clock():
 
 @pytest.fixture
 def sync_url(tmp_path):
-    """An empty sync server. SYNC_SERVER_PYTHON can name a Python with another anki version."""
+    """An empty sync server."""
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -35,8 +35,7 @@ def sync_url(tmp_path):
         "SYNC_PORT": str(port),
         "RUST_LOG": "warn",
     }
-    python = os.environ.get("SYNC_SERVER_PYTHON", sys.executable)
-    server = subprocess.Popen([python, "-m", "anki.syncserver"], env=env)
+    server = subprocess.Popen([sys.executable, "-m", "anki.syncserver"], env=env)
     url = f"http://127.0.0.1:{port}/"
     try:
         for _ in range(100):

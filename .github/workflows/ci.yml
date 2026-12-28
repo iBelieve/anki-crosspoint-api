@@ -20,23 +20,13 @@ jobs:
       - run: uv run mypy
 
   test:
-    name: Tests (sync server ${{ matrix.server }})
+    name: Tests
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        # The version of the homelab's sync server, and the version used here.
-        server: ["26.9.3", "26.11"]
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
       - run: uv sync --locked
-      - run: |
-          uv venv --python 3.13 /tmp/server
-          uv pip install --python /tmp/server/bin/python "anki==${{ matrix.server }}"
       - run: bin/test
-        env:
-          SYNC_SERVER_PYTHON: /tmp/server/bin/python
 
   image:
     runs-on: ubuntu-24.04

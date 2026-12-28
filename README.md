@@ -81,8 +81,12 @@ bin/test                # needs a C compiler and Linux
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
-The tests run the real Anki engine and sync server with made-up cards. To test
-against another server version, set `SYNC_SERVER_PYTHON` to a Python that has it.
+The tests run the real Anki engine and sync server with made-up cards. To try a
+copy of a real collection, on this computer only:
+
+```sh
+uv run python tools/try_collection.py copy.anki2 /tmp/try
+```
 
 - `native/clockshim.c` changes the clock that Anki sees. Anki works out
   intervals from the current time, so an answer from yesterday has to be
