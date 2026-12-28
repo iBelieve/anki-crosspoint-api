@@ -285,6 +285,49 @@ def test_yesterdays_answers_keep_todays_counts(desktop, make_engine):
     assert new_on_day_0(make_engine) == 0
 
 
+@pytest.mark.parametrize("suspended", [False, True])
+def test_answers_that_do_not_count_today_leave_newer_counts_elsewhere(desktop, make_engine, suspended):
+    cards = [desktop.add(f"n{i}", days_ago=3) for i in range(8)]
+    set_limits(desktop, 5)
+    now = max(time.time() - 60, day_start(desktop) + 1)
+    if suspended:
+        desktop.col.sched.suspend_cards([cards[7]])
+    desktop.answer(cards[0], 4, now)
+    desktop.sync(upload=True)
+    desktop.answer(cards[1], 4, now + 1)
+    desktop.answer(cards[2], 4, now + 2)
+    make_engine().replay_answers([answer(cards[7], 4, now + 3 if suspended else now - DAY)])
+    desktop.sync()
+    assert desktop.col.decks.get(desktop.col.decks.id("Memory::Verses"))["newToday"][1] == 3
+    assert desktop.col.sched.deck_due_tree(desktop.col.decks.id("Memory")).new_count == 2
+
+
+def test_an_interrupted_replay_changes_nothing(desktop, make_engine, tmp_path, monkeypatch):
+    cards = [desktop.add(f"n{i}", days_ago=3) for i in range(8)]
+    set_limits(desktop, 2)
+    now = max(time.time() - 5, day_start(desktop) + 1)
+    desktop.answer(cards[0], 4, now)
+    desktop.answer(cards[1], 4, now + 1)
+    desktop.sync(upload=True)
+    late = [answer(cards[2], 4, now - DAY)]
+    engine = make_engine()
+    replay_each = engine._replay_each
+
+    def replay_then_stop(col, answers, result):
+        replay_each(col, answers, result)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(engine, "_replay_each", replay_then_stop)
+    with pytest.raises(KeyboardInterrupt):
+        engine.replay_answers(late)
+    # As a killed worker would leave it.
+    (tmp_path / "data" / "scratch").mkdir()
+    (tmp_path / "data" / "scratch" / "collection.anki2-wal").write_bytes(b"old")
+    assert make_engine().replay_answers(late)["replayed"] == 1
+    assert new_on_day_0(make_engine) == 0
+    assert not (tmp_path / "data" / "scratch").exists()
+
+
 def test_todays_answers_count_on_other_devices(desktop, make_engine):
     cards = [desktop.add(f"n{i}", days_ago=3) for i in range(8)]
     set_limits(desktop, 5)
@@ -323,6 +366,21 @@ def test_only_a_later_review_or_manual_change_keeps_the_schedule(desktop, make_e
     at = time.time() - 3600
     result = make_engine().replay_answers([answer(moved, 3, at), answer(rescheduled, 3, at + 1)])
     assert (result["history_only"], result["replayed"]) == (1, 1)
+
+
+def test_cramming_in_anki_does_not_keep_the_schedule(desktop, make_engine):
+    card = review_card(desktop, "r")
+    filtered = desktop.col.decks.new_filtered("Memory::Cram")
+    deck = desktop.col.decks.get(filtered)
+    deck["terms"], deck["resched"] = [["", 100, 0]], False
+    desktop.col.decks.save(deck)
+    desktop.col.sched.rebuild_filtered_deck(filtered)
+    now = time.time()
+    desktop.answer(card, 3, now - 10)
+    assert desktop.history(card)[-1][5] == 3
+    desktop.sync(upload=True)
+    result = make_engine().replay_answers([answer(card, 3, now - 60)])
+    assert (result["history_only"], result["replayed"]) == (0, 1)
 
 
 def test_cards_in_filtered_decks_are_answered_in_their_own_deck(desktop, make_engine):
@@ -465,6 +523,28 @@ def test_content_comes_from_the_layout_or_the_template(desktop, make_engine):
     layout = CardLayout(("{Front}?",), ("{Back}",), "Back", HintRule(full_until=5))
     _, (laid_out,) = read_cards(make_engine(layouts={("Basic", "Card 1"): layout}).build_cards())
     assert (laid_out["id"], laid_out["question"], laid_out["hint"], laid_out["shown"]) == (card, "ref?", "FGsl", 4)
+
+
+@pytest.mark.parametrize(
+    ("note_type", "fields", "expected"),
+    [
+        ("Basic (type in the answer)", ("Capital of France", "Paris"), ("Capital of France", "Paris")),
+        ("typed cloze", ("Paris is in {{c1::France}}", ""), ("Paris is in [...]", "France")),
+    ],
+)
+def test_typed_answers_are_shown(desktop, make_engine, note_type, fields, expected):
+    models = desktop.col.models
+    if note_type == "typed cloze":
+        model = models.copy(models.by_name("Cloze"))
+        model["name"] = note_type
+        model["tmpls"][0]["afmt"] = "{{cloze:Text}}<hr id=answer>{{type:cloze:Text}}"
+        models.update_dict(model)
+    note = desktop.col.new_note(models.by_name(note_type))
+    note.fields[0], note.fields[1] = fields
+    desktop.col.add_note(note, desktop.col.decks.id("Memory::Verses"))
+    desktop.sync(upload=True)
+    _, (card,) = read_cards(make_engine().build_cards())
+    assert (card["question"], card["answer"]) == expected
 
 
 def test_configuration_mistakes_are_reported(desktop, make_engine):

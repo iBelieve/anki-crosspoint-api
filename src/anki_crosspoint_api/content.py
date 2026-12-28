@@ -36,6 +36,8 @@ _BLOCKS = frozenset(
     ]
 )
 _HIDDEN = frozenset({"script", "style", "title"})
+_NEVER_CLOSED = frozenset({"area", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "wbr"})
+_NOT_DISPLAYED = re.compile(r"\bdisplay\s*:\s*none\b", re.IGNORECASE)
 _ANSWER_MARK = re.compile(r"<hr\b[^>]*\bid\s*=\s*[\"']?answer\b[^>]*>", re.IGNORECASE)
 _MEDIA = re.compile(r"\[sound:[^\]]*\]|\[\[type:[^\]]*\]\]|\[anki:[^\]]*\]")
 # Soft hyphens, zero-width characters and direction marks.
@@ -65,11 +67,14 @@ class _Cleaner(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.lines: list[list[tuple[str, tuple[str, ...]]]] = [[]]
         self._open: list[str] = []
-        self._hidden = 0
+        self._hidden: str | None = None  # the outermost hidden element
+        self._hidden_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in _HIDDEN:
-            self._hidden += 1
+        if self._hidden:
+            self._hidden_depth += tag == self._hidden
+        elif tag not in _NEVER_CLOSED and _is_hidden(tag, dict(attrs)):
+            self._hidden, self._hidden_depth = tag, 1
         elif tag == "br":
             self.lines.append([])
         elif tag in _BLOCKS:
@@ -82,8 +87,10 @@ class _Cleaner(HTMLParser):
             self.handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in _HIDDEN:
-            self._hidden = max(0, self._hidden - 1)
+        if self._hidden:
+            self._hidden_depth -= tag == self._hidden
+            if not self._hidden_depth:
+                self._hidden = None
         elif tag in _BLOCKS:
             self._start_block()
         elif _TAGS.get(tag) in self._open:
@@ -102,11 +109,18 @@ class _Cleaner(HTMLParser):
             self.lines.append([])
 
 
-def _clean_lines(html: str) -> list[list[tuple[str, tuple[str, ...]]]]:
+def _is_hidden(tag: str, attrs: Mapping[str, str | None]) -> bool:
+    if tag in _HIDDEN or _NOT_DISPLAYED.search(attrs.get("style") or ""):
+        return True
+    # {{hint:Field}} makes this link, followed by the hidden text.
+    return tag == "a" and "hint" in (attrs.get("class") or "").split()
+
+
+def _clean_lines(html: str, *, superscripts: bool = True) -> list[list[tuple[str, tuple[str, ...]]]]:
     cleaner = _Cleaner()
     cleaner.feed(_MEDIA.sub("", html))
     cleaner.close()
-    lines = [_collapse(line) for line in cleaner.lines]
+    lines = [_collapse(line, superscripts) for line in cleaner.lines]
     while lines and not lines[0]:
         lines.pop(0)
     while lines and not lines[-1]:
@@ -114,21 +128,26 @@ def _clean_lines(html: str) -> list[list[tuple[str, tuple[str, ...]]]]:
     return lines
 
 
-def _collapse(line: list[tuple[str, tuple[str, ...]]]) -> list[tuple[str, tuple[str, ...]]]:
+def _collapse(line: list[tuple[str, tuple[str, ...]]], superscripts: bool) -> list[tuple[str, tuple[str, ...]]]:
     """Collapses white space, but keeps the no-break spaces that indent a line."""
     out: list[tuple[str, tuple[str, ...]]] = []
-    at_start = True
+    at_start = indenting = True
     after_space = False
     for text, tags in line:
+        if not superscripts and "sup" in tags:
+            # What follows is not an indent, and stays apart if there was a space.
+            indenting = False
+            after_space |= not at_start and any(char.isspace() for char in text)
+            continue
         kept = ""
         for char in text:
-            if at_start and char == "\u00a0":
+            if indenting and char == "\u00a0":
                 kept += char
             elif char.isspace():
                 after_space = not at_start
             else:
                 kept += " " + char if after_space else char
-                at_start = after_space = False
+                at_start = indenting = after_space = False
         if kept:
             out.append((kept, tags))
     return out if any(text.strip() for text, _ in out) else []
@@ -148,9 +167,7 @@ def to_markup(html: str) -> str:
 
 
 def to_text(html: str, *, superscripts: bool = True) -> str:
-    return "\n".join(
-        "".join(text for text, tags in line if superscripts or "sup" not in tags) for line in _clean_lines(html)
-    )
+    return "\n".join("".join(text for text, _ in line) for line in _clean_lines(html, superscripts=superscripts))
 
 
 def initials(html: str) -> str:

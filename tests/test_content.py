@@ -30,6 +30,8 @@ BASIC = HintRule(full_until=14, start_until=21, button_until=35)
         ("<b>never closed", "<b>never closed</b>"),
         ("", ""),
         ("&nbsp;<br>", ""),
+        ('a <a class=hint href="#">Show</a><div class=hint style="display: none">x<div>y</div>z<br></div>b', "a b"),
+        ('a<br style="display:none">b<img style="display:none">c', "a<br/>bc"),
     ],
 )
 def test_markup(html, expected):
@@ -46,6 +48,9 @@ def test_markup(html, expected):
         ("[He] is good\u2014always; well-known", "Hig\u2014a; w"),
         ("a &amp; b", "a & b"),
         ("<sup>16</sup>For God so loved", "FGsl"),
+        ("<sup>16</sup>&nbsp;For God", "FG"),
+        ("God so loved <sup>17</sup>the world", "Gsltw"),
+        ("God so loved<sup> 17 </sup>the world", "Gsltw"),
     ],
 )
 def test_initials(html, expected):

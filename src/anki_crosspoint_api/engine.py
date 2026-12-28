@@ -4,9 +4,10 @@ Runs in a worker process of its own, because it changes the process's clock.
 """
 
 import logging
+import os
+import re
 import secrets
 import shutil
-import tempfile
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -25,6 +26,7 @@ from anki.consts import (
     QUEUE_TYPE_MANUALLY_BURIED,
     QUEUE_TYPE_SIBLING_BURIED,
     QUEUE_TYPE_SUSPENDED,
+    REVLOG_CRAM,
     REVLOG_LRN,
     REVLOG_RESCHED,
     REVLOG_REV,
@@ -50,7 +52,7 @@ MAX_FUTURE_SECS = 600
 MAX_AGE_SECS = 365 * SECONDS_PER_DAY
 SYNC_ATTEMPTS = 3
 MAX_ID_SHIFT_MS = 500
-_DAILY_COUNTS = ("newToday", "revToday", "lrnToday", "timeToday")
+_TYPED_ANSWER = re.compile(r"\[\[type:(?:nc:)?(cloze:)?([^\]]+)\]\]")
 
 
 class EngineError(Exception):
@@ -91,11 +93,8 @@ class Engine:
             self._pull(col)
         # Finding a later day's cards means taking earlier ones out of the
         # queue, so that happens on a copy.
-        with tempfile.TemporaryDirectory(dir=self._data_dir) as scratch:
-            copy = Path(scratch) / "collection.anki2"
-            shutil.copyfile(self._path, copy)
-            with self._open(copy) as col:
-                return write_card_file(self._choose_cards(col))
+        with self._copy() as copy, self._open(copy) as col:
+            return write_card_file(self._choose_cards(col))
 
     # Syncing
 
@@ -106,6 +105,18 @@ class Engine:
             yield col
         finally:
             col.close()
+
+    @contextmanager
+    def _copy(self) -> Iterator[Path]:
+        """A copy of the collection, which must be closed. Always in the same
+        place, so that a killed worker leaves nothing behind for long."""
+        folder = self._data_dir / "scratch"
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir()
+        try:
+            yield Path(shutil.copy(self._path, folder / self._path.name))
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
 
     @contextmanager
     def _open_synced(self) -> Iterator[Collection]:
@@ -165,21 +176,35 @@ class Engine:
         backups = self._data_dir / "backups"
         backups.mkdir(exist_ok=True)
         col.create_backup(backup_folder=str(backups), force=True, wait_for_completion=True)
+        # Every answer is saved on its own, but the clean-up comes at the end. On a
+        # copy, a replay that is cut short changes nothing.
+        col.close()
+        try:
+            with self._copy() as copy:
+                with self._open(copy) as work:
+                    self._replay_pending(work, pending, result)
+                os.replace(copy, self._path)
+        finally:
+            col.reopen()
+        return result
+
+    def _replay_pending(self, col: Collection, pending: Sequence[Answer], result: ReplayResult) -> None:
         today = col._backend.sched_timing_today().next_day_at - SECONDS_PER_DAY
         earlier = [a for a in pending if a.answered_at_ms / 1000 < today]
         if earlier:
             with self._todays_state_kept(col):
                 self._replay_each(col, earlier, result)
-        self._replay_each(col, pending[len(earlier) :], result)
-        # The replay dated the decks back. Their daily counts are current, though,
+        replayed = self._replay_each(col, pending[len(earlier) :], result)
+        # The replay dated these decks back. Their daily counts are current, though,
         # and must win over an older copy on another device.
-        for deck in self._decks_above(col, pending):
+        for deck in self._decks_above(col, replayed):
             # save() would ignore a deck without other changes.
             deck["mod"], deck["usn"] = int(time.time()), -1
             col.decks.update(deck, preserve_usn=True)
-        return result
 
-    def _replay_each(self, col: Collection, answers: Sequence[Answer], result: ReplayResult) -> None:
+    def _replay_each(self, col: Collection, answers: Sequence[Answer], result: ReplayResult) -> list[Answer]:
+        """Returns the answers that changed a schedule."""
+        replayed = []
         for answer in answers:
             try:
                 if self._schedule_has_moved_on(col, answer):
@@ -188,32 +213,29 @@ class Engine:
                 else:
                     self._answer(col, answer)
                     result.replayed += 1
+                    replayed.append(answer)
             except (InvalidInput, NotFoundError):
                 # Trying again would fail again and block every later answer.
                 log.exception("skipped: card %d answered at %d", answer.card_id, answer.answered_at_ms)
                 result.skipped += 1
+        return replayed
 
     @contextmanager
     def _todays_state_kept(self, col: Collection) -> Iterator[None]:
         """For answers from earlier days: they reset the decks' daily counts and
         bury siblings, which by now would have come back."""
-        today = col._backend.sched_timing_today().days_elapsed
-        counts = {
-            deck["id"]: {key: deck[key] for key in _DAILY_COUNTS}
-            for deck in col.decks.all()
-            if deck["newToday"][0] == today
-        }
+        decks = col.decks.all()
         buried = set(self._buried(col))
         # Anki remembers which day it is until that day ends, so it would not
         # notice the clock going back.
         col.close()
         col.reopen()
         yield
-        for deck_id, count in counts.items():
-            deck = col.decks.get(deck_id)
-            if deck is not None and any(deck[key] != count[key] for key in _DAILY_COUNTS):
-                deck.update(count)
-                col.decks.save(deck)
+        for deck in decks:
+            if deck != col.decks.get(deck["id"]):
+                # With its old date, so that newer counts from a device that has
+                # not synced yet still win.
+                col.decks.update(deck, preserve_usn=True)
         if newly_buried := [card_id for card_id in self._buried(col) if card_id not in buried]:
             col.sched.unbury_cards(newly_buried)
 
@@ -253,9 +275,11 @@ class Engine:
 
     def _schedule_has_moved_on(self, col: Collection, answer: Answer) -> bool:
         # RESCHED is a manual due date or reset. Rescheduling by FSRS has its own
-        # type and does not count: nobody looked at the card.
+        # type and does not count: nobody looked at the card. Neither does cramming
+        # in a filtered deck that leaves the schedule alone; it has no factor.
         newer = _db(col).scalar(
-            f"select 1 from revlog where cid = ? and id > ? and (ease > 0 or type = {REVLOG_RESCHED})",
+            f"select 1 from revlog where cid = ? and id > ? "
+            f"and (type = {REVLOG_RESCHED} or (ease > 0 and not (type = {REVLOG_CRAM} and factor = 0)))",
             answer.card_id,
             answer.answered_at_ms,
         )
@@ -393,12 +417,22 @@ class Engine:
         layout = self._config.layouts.get((note_type, template))
         if layout is None:
             output = card.render_output()
-            return render_templates(output.question_text, output.answer_text)
+            return render_templates(output.question_text, self._with_typed_answer(card, output.answer_text))
         fields = dict(card.note().items())
         missing = layout.field_names() - fields.keys()
         if missing:
             raise EngineError(f"note type {note_type!r} has no field {sorted(missing)}; check config.toml")
         return render_layout(layout, fields, card.ivl if card.type == CARD_TYPE_REV else 0)
+
+    def _with_typed_answer(self, card: AnkiCard, html: str) -> str:
+        """Anki's window fills in {{type:Field}} itself; often it is the only answer."""
+        fields = dict(card.note().items())
+
+        def fill(match: re.Match[str]) -> str:
+            text = fields.get(match[2], "")
+            return card.col.extract_cloze_for_typing(text, card.ord + 1) if match[1] else text
+
+        return _TYPED_ANSWER.sub(fill, html)
 
     def _deck_id(self, col: Collection, name: str) -> DeckId:
         deck_id = col.decks.id_for_name(name)

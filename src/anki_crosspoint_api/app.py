@@ -132,7 +132,14 @@ def main() -> None:
         shim=Path(os.environ.get("CLOCKSHIM", "/usr/local/lib/clockshim.so")),
         token=os.environ.get("READER_TOKEN", ""),
     )
-    serve(app, host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), threads=4)
+    serve(
+        app,
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", "5000")),
+        threads=4,
+        # Waitress stores the whole body before Flask can check the token.
+        max_request_body_size=MAX_LOG_BYTES + 1,
+    )
 
 
 if __name__ == "__main__":
