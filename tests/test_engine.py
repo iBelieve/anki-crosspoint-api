@@ -1,0 +1,343 @@
+"""The engine against the real Anki backend and sync server, with made-up cards."""
+
+import struct
+import time
+
+import pytest
+from anki.collection import Collection
+from anki.sync_pb2 import SyncCollectionResponse
+from conftest import PASSWORD, USER
+
+from anki_crosspoint_api import formats as f
+from anki_crosspoint_api.config import CardLayout, Config, HintRule, SyncServer
+from anki_crosspoint_api.engine import Engine, EngineError, _next_states
+
+DAY = 86400
+CARD = struct.Struct("<qIHHHHHBBIBBH4i12s12s12s12s")
+
+
+class Desktop:
+    """Anki on a computer, syncing with the same server."""
+
+    def __init__(self, path, url, clock):
+        # Due dates count from the day the collection was made.
+        with clock.at(time.time() - 100 * DAY):
+            self.col = Collection(str(path))
+        self.url = url
+        self.clock = clock
+
+    def add(self, front, back="back", deck="Memory::Verses", days_ago=0):
+        with self.clock.at(time.time() - days_ago * DAY):
+            note = self.col.new_note(self.col.models.by_name("Basic"))
+            note["Front"], note["Back"] = front, back
+            self.col.add_note(note, self.col.decks.id(deck))
+            return note.card_ids()[0]
+
+    def answer(self, card_id, rating, at):
+        with self.clock.at(at):
+            states = self.col._backend.get_scheduling_states(card_id)
+            card = self.col.get_card(card_id)
+            card.start_timer()
+            answer = self.col.sched.build_answer(card=card, states=states, rating=rating - 1)
+            assert _next_states(states)[rating - 1] == answer.new_state
+            answer.answered_at_millis = int(at * 1000)
+            answer.milliseconds_taken = 4000
+            self.col.sched.answer_card(answer)
+
+    def sync(self, upload=False):
+        auth = self.col.sync_login(USER, PASSWORD, self.url)
+        required = self.col.sync_collection(auth, False).required
+        if required in (SyncCollectionResponse.NO_CHANGES, SyncCollectionResponse.NORMAL_SYNC):
+            return
+        self.col.close_for_full_sync()
+        self.col.full_upload_or_download(auth=auth, server_usn=None, upload=upload)
+        self.col.reopen(after_full_sync=True)
+
+    def schedule(self, card_id):
+        return self.col.db.first(
+            "select type, queue, due, ivl, factor, reps, lapses, left, data from cards where id = ?", card_id
+        )
+
+    def history(self, card_id):
+        return self.col.db.all(
+            "select id, ease, ivl, lastIvl, time, type from revlog where cid = ? order by id", card_id
+        )
+
+
+@pytest.fixture
+def desktop(tmp_path, sync_url, clock):
+    desktop = Desktop(tmp_path / "desktop.anki2", sync_url, clock)
+    desktop.col.set_config("fsrs", True)
+    desktop.col.decks.id("Memory::Verses")
+    yield desktop
+    desktop.col.close()
+
+
+@pytest.fixture
+def make_engine(tmp_path, sync_url, clock):
+    def make(decks=("Memory",), days=7, layouts=None):
+        data = tmp_path / "data"
+        data.mkdir(exist_ok=True)
+        config = Config(SyncServer(sync_url, USER, PASSWORD), decks, days, layouts or {})
+        return Engine(data, config, clock)
+
+    return make
+
+
+def review_card(desktop, front, days_ago=20):
+    """A card answered Good three times, so that it is in review."""
+    card_id = desktop.add(front, days_ago=days_ago + 5)
+    start = time.time() - days_ago * DAY
+    desktop.answer(card_id, 3, start)
+    desktop.answer(card_id, 3, start + 700)
+    desktop.answer(card_id, 3, start + 3 * DAY)
+    return card_id
+
+
+def answer(card_id, rating, at):
+    return f.Answer(card_id, int(at * 1000), 4000, rating)
+
+
+def read_cards(data):
+    deck_count, card_count = struct.unpack_from("<HI", data, 6)
+    cards_at = 64 + 64 * deck_count
+    text_at = cards_at + 96 * card_count
+    text = lambda offset, length: data[text_at + offset : text_at + offset + length].decode()  # noqa: E731
+    decks = []
+    for i in range(deck_count):
+        name_at, name_len, parent, new, reviews = struct.unpack_from("<IHHHH", data, 64 + 64 * i)
+        decks.append((text(name_at, name_len), parent, new, reviews))
+    cards = []
+    for i in range(card_count):
+        v = CARD.unpack_from(data, cards_at + 96 * i)
+        cards.append(
+            {
+                "id": v[0], "question": text(v[1], v[2]), "answer": text(v[1] + v[2], v[3]),
+                "hint": text(v[1] + v[2] + v[3], v[4]), "shown": v[5], "deck": v[6], "day": v[7], "kind": v[8],
+                "due_at": v[9], "steps_left": v[10], "flags": v[11], "next": v[13:17],
+                "labels": [label.rstrip(b"\0").decode() for label in v[17:]],
+            }
+        )  # fmt: skip
+    return decks, cards
+
+
+# Answers
+
+
+def test_late_answers_match_the_same_answers_given_in_anki(desktop, make_engine, tmp_path, clock):
+    cards = [review_card(desktop, f"r{i}") for i in range(8)] + [desktop.add(f"n{i}", days_ago=9) for i in range(8)]
+    desktop.sync(upload=True)
+    now = time.time()
+    given = [(card, 1 + i % 4, now - 2 * DAY + i * 10) for i, card in enumerate(cards)]
+    given += [(card, 3, now - 2 * DAY + 1000 + i * 10) for i, card in enumerate(cards)]
+    given += [(card, 1 + i % 4, now - DAY + i * 10) for i, card in enumerate(cards)]
+
+    result = make_engine().replay_answers([answer(*g) for g in reversed(given)])
+    assert result == {"replayed": len(given), "already_recorded": 0, "history_only": 0, "skipped": 0}
+
+    # The same answers, given on time in Anki on a copy without the reader.
+    desktop.col.close()
+    copy = tmp_path / "on-time.anki2"
+    copy.write_bytes((tmp_path / "desktop.anki2").read_bytes())
+    desktop.col = Collection(str(tmp_path / "desktop.anki2"))
+    on_time = Desktop(copy, desktop.url, clock)
+    for g in given:
+        on_time.answer(*g)
+    desktop.sync()
+    for card in cards:
+        assert desktop.schedule(card) == on_time.schedule(card)
+        assert desktop.history(card) == on_time.history(card)
+    on_time.col.close()
+
+
+def test_sending_answers_again_changes_nothing(desktop, make_engine):
+    card = review_card(desktop, "r")
+    desktop.sync(upload=True)
+    answers = [answer(card, 3, time.time() - 3600)]
+    make_engine().replay_answers(answers)
+    desktop.sync()
+    before = desktop.schedule(card), desktop.history(card)
+    result = make_engine().replay_answers(answers)
+    assert result["already_recorded"] == 1
+    assert result["replayed"] == 0
+    desktop.sync()
+    assert (desktop.schedule(card), desktop.history(card)) == before
+
+
+def test_a_later_review_in_anki_keeps_the_schedule(desktop, make_engine):
+    card = review_card(desktop, "r")
+    desktop.sync(upload=True)
+    make_engine().build_cards()
+    now = time.time()
+    desktop.answer(card, 3, now - 3600)
+    desktop.sync()
+    schedule, history = desktop.schedule(card), desktop.history(card)
+
+    result = make_engine().replay_answers([answer(card, 1, now - 7200)])
+    assert result["history_only"] == 1
+    desktop.sync()
+    assert desktop.schedule(card) == schedule
+    assert len(desktop.history(card)) == len(history) + 1
+    last_two = [tuple(entry[:2]) for entry in desktop.history(card)][-2:]
+    assert last_two == [(int((now - 7200) * 1000), 1), (int((now - 3600) * 1000), 3)]
+    # Repeating it adds nothing.
+    assert make_engine().replay_answers([answer(card, 1, now - 7200)])["already_recorded"] == 1
+
+
+def test_suspended_cards_stay_suspended(desktop, make_engine):
+    card = review_card(desktop, "r")
+    desktop.col.sched.suspend_cards([card])
+    desktop.sync(upload=True)
+    assert make_engine().replay_answers([answer(card, 3, time.time() - 60)])["history_only"] == 1
+    desktop.sync()
+    assert desktop.schedule(card)[1] == -1
+
+
+def test_impossible_answers_are_skipped(desktop, make_engine):
+    card = review_card(desktop, "r")
+    desktop.sync(upload=True)
+    before = desktop.history(card)
+    now = time.time()
+    answers = [answer(card, 3, now + DAY), answer(card, 3, 1000), answer(12345, 3, now - 60)]
+    result = make_engine().replay_answers(answers)
+    assert result == {"replayed": 0, "already_recorded": 0, "history_only": 0, "skipped": 3}
+    desktop.sync()
+    assert desktop.history(card) == before
+
+
+def test_a_full_upload_from_another_device_is_downloaded(desktop, make_engine):
+    first = review_card(desktop, "r")
+    desktop.sync(upload=True)
+    make_engine().replay_answers([answer(first, 3, time.time() - 3600)])
+    desktop.sync()
+    second = review_card(desktop, "s")
+    desktop.col.mod_schema(check=False)
+    desktop.sync(upload=True)
+    assert make_engine().replay_answers([answer(second, 3, time.time() - 60)])["replayed"] == 1
+    desktop.sync()
+    assert len(desktop.history(first)) == len(desktop.history(second)) == 4
+
+
+def test_replays_again_if_the_server_changes_midway(desktop, make_engine):
+    card = review_card(desktop, "r")
+    desktop.sync(upload=True)
+    engine = make_engine()
+    replay, uploads = engine._replay, []
+
+    def replay_then_upload(col, answers):
+        result = replay(col, answers)
+        if not uploads:
+            uploads.append(1)
+            desktop.col.mod_schema(check=False)
+            desktop.sync(upload=True)
+        return result
+
+    engine._replay = replay_then_upload
+    assert engine.replay_answers([answer(card, 3, time.time() - 3600)])["replayed"] == 1
+    desktop.sync()
+    assert len(desktop.history(card)) == 4
+
+
+def test_backs_up_before_changing_anything(desktop, make_engine, tmp_path):
+    card = review_card(desktop, "r")
+    desktop.sync(upload=True)
+    make_engine().replay_answers([])
+    assert not (tmp_path / "data/backups").exists()
+    make_engine().replay_answers([answer(card, 3, time.time() - 60)])
+    assert len(list((tmp_path / "data/backups").iterdir())) == 1
+
+
+def test_never_uploads_to_an_empty_server(make_engine):
+    engine = make_engine()
+    with engine._open(engine._path) as col:
+        note = col.new_note(col.models.by_name("Basic"))
+        note["Front"] = "x"
+        col.add_note(note, col.decks.id("Default"))
+    with pytest.raises(EngineError):
+        engine.build_cards()
+
+
+# Cards
+
+
+def test_card_file_holds_the_coming_days_within_the_limits(desktop, make_engine):
+    config = desktop.col.decks.config_dict_for_deck_id(desktop.col.decks.id("Memory"))
+    config["new"]["perDay"], config["rev"]["perDay"] = 2, 3
+    desktop.col.decks.update_config(config)
+    due = [review_card(desktop, f"r{i}", days_ago=40) for i in range(10)]
+    new = [desktop.add(f"n{i}", days_ago=1) for i in range(5)]
+    other = review_card(desktop, "other")
+    desktop.col.set_deck([other], desktop.col.decks.id("Elsewhere"))
+    desktop.sync(upload=True)
+
+    decks, cards = read_cards(make_engine().build_cards())
+    assert decks == [("Memory", 0xFFFF, 2, 3), ("Verses", 0, 2, 3)]
+    per_day = [[c["id"] for c in cards if c["day"] == day] for day in range(7)]
+    assert len({c for day in per_day for c in day}) == len(cards)
+    assert {c["id"] for c in cards} == set(due + new)
+    for day in per_day:
+        assert len(set(day) & set(new)) <= 2
+        assert len(set(day) & set(due)) <= 3
+    assert len(per_day[0]) >= 3
+    assert all(c["deck"] == 1 for c in cards)
+
+
+def test_building_cards_leaves_the_collection_alone(desktop, make_engine):
+    cards = [review_card(desktop, f"r{i}") for i in range(3)]
+    desktop.sync(upload=True)
+    make_engine().build_cards()
+    make_engine().build_cards()
+    before = [desktop.schedule(c) for c in cards]
+    desktop.sync()
+    assert [desktop.schedule(c) for c in cards] == before
+    engine = make_engine()
+    with engine._open(engine._path) as col:
+        assert col.db.scalar("select count() from cards where queue = -1") == 0
+
+
+def test_buttons_match_what_the_replay_does(desktop, make_engine):
+    cards = [review_card(desktop, f"r{i}", days_ago=60) for i in range(4)]
+    cards += [desktop.add(f"n{i}", days_ago=1) for i in range(4)]
+    desktop.sync(upload=True)
+    _, listed = read_cards(make_engine().build_cards())
+    listed = {c["id"]: c for c in listed}
+    now = time.time()
+    make_engine().replay_answers([answer(c, 1 + i % 4, now - 60 + i) for i, c in enumerate(cards)])
+    desktop.sync()
+    for i, card in enumerate(cards):
+        interval = desktop.history(card)[-1][2]
+        assert listed[card]["next"][i % 4] == interval
+        assert listed[card]["labels"][i % 4]
+        assert "\u2068" not in listed[card]["labels"][i % 4]
+
+
+def test_learning_cards_due_later_today_are_included(desktop, make_engine):
+    card = desktop.add("n", days_ago=1)
+    now = time.time()
+    desktop.answer(card, 1, now - 5)
+    desktop.answer(card, 3, now)
+    desktop.sync(upload=True)
+    _, cards = read_cards(make_engine().build_cards())
+    assert [c["id"] for c in cards] == [card]
+    assert cards[0]["kind"] == f.KIND_LEARNING
+    assert cards[0]["steps_left"] == 1
+    assert abs(cards[0]["due_at"] - (now + 600)) < 200
+
+
+def test_content_comes_from_the_layout_or_the_template(desktop, make_engine):
+    card = desktop.add("ref", "For God so loved")
+    desktop.sync(upload=True)
+    _, (plain,) = read_cards(make_engine().build_cards())
+    assert (plain["question"], plain["answer"], plain["hint"]) == ("ref", "For God so loved", "")
+    layout = CardLayout(("{Front}?",), ("{Back}",), "Back", HintRule(full_until=5))
+    _, (laid_out,) = read_cards(make_engine(layouts={("Basic", "Card 1"): layout}).build_cards())
+    assert (laid_out["id"], laid_out["question"], laid_out["hint"], laid_out["shown"]) == (card, "ref?", "FGsl", 4)
+
+
+def test_configuration_mistakes_are_reported(desktop, make_engine):
+    desktop.add("n")
+    desktop.sync(upload=True)
+    with pytest.raises(EngineError, match="no deck"):
+        make_engine(decks=("Nope",)).build_cards()
+    with pytest.raises(EngineError, match="no field"):
+        make_engine(layouts={("Basic", "Card 1"): CardLayout(("{Nope}",), ())}).build_cards()

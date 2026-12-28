@@ -1,0 +1,33 @@
+[project]
+name = "anki-crosspoint-api"
+version = "0.1.0"
+description = "Syncs Anki flashcards with a CrossPoint e-reader"
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+requires-python = ">=3.13"
+# The engine uses private parts of anki, so its version is exact.
+dependencies = ["anki==26.11", "flask>=3.1,<4", "waitress>=3,<4"]
+
+[project.scripts]
+anki-crosspoint-api = "anki_crosspoint_api.app:main"
+
+[dependency-groups]
+dev = ["mypy==2.*", "pytest>=9,<10", "ruff==0.16.9", "types-waitress"]
+
+[build-system]
+requires = ["uv_build>=0.9"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "C4", "SIM", "PIE", "PLE", "PLW", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003", "E501"]
+
+[tool.mypy]
+strict = true
+files = ["src"]

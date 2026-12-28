@@ -1,0 +1,354 @@
+"""All work on the Anki collection: syncing, replaying answers, choosing cards.
+
+Runs in a worker process of its own, because it changes the process's clock.
+"""
+
+import logging
+import secrets
+import shutil
+import tempfile
+import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from anki.collection import Collection
+
+# isort: split
+# After anki.collection, because importing anki.cards first is a circular import.
+from anki.cards import Card as AnkiCard
+from anki.cards import CardId
+from anki.consts import CARD_TYPE_REV, QUEUE_TYPE_LRN, QUEUE_TYPE_SUSPENDED, REVLOG_LRN, REVLOG_REV
+from anki.dbproxy import DBProxy
+from anki.decks import DeckId
+from anki.scheduler.v3 import Scheduler
+from anki.scheduler_pb2 import CardAnswer, SchedulingState, SchedulingStates
+from anki.sync_pb2 import SyncCollectionResponse
+
+from .clock import Clock
+from .config import Config
+from .content import Content, render_layout, render_templates
+from .formats import MAX_CARDS, MAX_DECKS, Answer, Card, CardFile, Deck, write_card_file
+
+log = logging.getLogger(__name__)
+
+SECONDS_PER_DAY = 86400
+# An answer dated later than this, or older than a year, means the reader's
+# clock was wrong. Replaying it would damage the card's history.
+MAX_FUTURE_SECS = 600
+MAX_AGE_SECS = 365 * SECONDS_PER_DAY
+SYNC_ATTEMPTS = 3
+
+
+class EngineError(Exception):
+    """The work could not be done; nothing was confirmed."""
+
+
+@dataclass
+class ReplayResult:
+    replayed: int = 0
+    already_recorded: int = 0
+    history_only: int = 0  # reviewed again in Anki since, or suspended
+    skipped: int = 0  # the card is gone, or the time cannot be right
+
+
+class Engine:
+    def __init__(self, data_dir: Path, config: Config, clock: Clock) -> None:
+        self._data_dir = data_dir
+        self._config = config
+        self._clock = clock
+        self._path = data_dir / "collection.anki2"
+
+    def replay_answers(self, answers: Sequence[Answer]) -> dict[str, int]:
+        """Records the answers in Anki and syncs them. Safe to repeat."""
+        with self._open(self._path) as col:
+            for _ in range(SYNC_ATTEMPTS):
+                self._pull(col)
+                result = self._replay(col, answers)
+                # A full upload from another device can come in between. The next
+                # attempt downloads that collection and replays onto it.
+                if self._sync(col) in _SYNCED:
+                    log.info("answers: %s", result)
+                    return asdict(result)
+        raise EngineError("the sync server kept asking for a full sync")
+
+    def build_cards(self) -> bytes:
+        """The card file for the coming days, from a freshly synced collection."""
+        with self._open(self._path) as col:
+            self._pull(col)
+        # Finding a later day's cards means taking earlier ones out of the
+        # queue, so that happens on a copy.
+        with tempfile.TemporaryDirectory(dir=self._data_dir) as scratch:
+            copy = Path(scratch) / "collection.anki2"
+            shutil.copyfile(self._path, copy)
+            with self._open(copy) as col:
+                return write_card_file(self._choose_cards(col))
+
+    # Syncing
+
+    @contextmanager
+    def _open(self, path: Path) -> Iterator[Collection]:
+        col = Collection(str(path))
+        try:
+            yield col
+        finally:
+            col.close()
+
+    def _sync(self, col: Collection) -> int:
+        sync = self._config.sync
+        self._auth = col.sync_login(sync.username, sync.password, sync.url)
+        return col.sync_collection(self._auth, False).required
+
+    def _pull(self, col: Collection) -> None:
+        required = self._sync(col)
+        if required == SyncCollectionResponse.FULL_UPLOAD:
+            raise EngineError("the sync server has no collection; sync Anki with it first")
+        if required not in _SYNCED:
+            log.info("downloading the whole collection")
+            # This drops local changes, but only answers the reader still has.
+            col.close_for_full_sync()
+            try:
+                col.full_upload_or_download(auth=self._auth, server_usn=None, upload=False)
+            finally:
+                col.reopen(after_full_sync=True)
+        # Otherwise every answer would be skipped as belonging to a deleted card.
+        if not _db(col).scalar("select 1 from cards limit 1"):
+            raise EngineError("the collection on the sync server is empty")
+
+    # Replaying answers
+
+    def _replay(self, col: Collection, answers: Sequence[Answer]) -> ReplayResult:
+        result = ReplayResult()
+        now = time.time()
+        pending = []
+        for answer in sorted(answers, key=lambda a: a.answered_at_ms):
+            age = now - answer.answered_at_ms / 1000
+            if _db(col).scalar("select 1 from revlog where id = ? and cid = ?", answer.answered_at_ms, answer.card_id):
+                result.already_recorded += 1
+            elif not -MAX_FUTURE_SECS <= age <= MAX_AGE_SECS:
+                log.warning("skipped: card %d answered at %d", answer.card_id, answer.answered_at_ms)
+                result.skipped += 1
+            elif not _db(col).scalar("select 1 from cards where id = ?", answer.card_id):
+                log.warning("skipped: card %d is gone", answer.card_id)
+                result.skipped += 1
+            else:
+                pending.append(answer)
+        if not pending:
+            return result
+
+        backups = self._data_dir / "backups"
+        backups.mkdir(exist_ok=True)
+        col.create_backup(backup_folder=str(backups), force=True, wait_for_completion=True)
+        for answer in pending:
+            if self._schedule_has_moved_on(col, answer):
+                self._add_to_history(col, answer)
+                result.history_only += 1
+            else:
+                self._answer(col, answer)
+                result.replayed += 1
+        return result
+
+    def _schedule_has_moved_on(self, col: Collection, answer: Answer) -> bool:
+        newer = _db(col).scalar("select 1 from revlog where cid = ? and id > ?", answer.card_id, answer.answered_at_ms)
+        queue = _db(col).scalar("select queue from cards where id = ?", answer.card_id)
+        return bool(newer) or queue == QUEUE_TYPE_SUSPENDED
+
+    def _answer(self, col: Collection, answer: Answer) -> None:
+        with self._clock.at(answer.answered_at_ms / 1000):
+            states = col._backend.get_scheduling_states(answer.card_id)
+            col._backend.answer_card(
+                CardAnswer(
+                    card_id=answer.card_id,
+                    current_state=states.current,
+                    new_state=_next_states(states)[answer.rating - 1],
+                    rating=CardAnswer.Rating.ValueType(answer.rating - 1),
+                    answered_at_millis=answer.answered_at_ms,
+                    milliseconds_taken=self._taken(col, answer),
+                )
+            )
+
+    def _taken(self, col: Collection, answer: Answer) -> int:
+        return min(answer.taken_ms, col.get_card(CardId(answer.card_id)).time_limit())
+
+    def _add_to_history(self, col: Collection, answer: Answer) -> None:
+        """Adds the review without touching the card's schedule."""
+        older = _db(col).first(
+            "select ivl, factor from revlog where cid = ? and id < ? order by id desc limit 1",
+            answer.card_id,
+            answer.answered_at_ms,
+        )
+        interval, factor = older or (0, 0)
+        _db(col).execute(
+            "insert into revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type) "
+            "values (?, ?, -1, ?, ?, ?, ?, ?, ?)",
+            answer.answered_at_ms,
+            answer.card_id,
+            answer.rating,
+            interval,
+            interval,
+            factor,
+            self._taken(col, answer),
+            REVLOG_REV if interval > 0 else REVLOG_LRN,
+        )
+        # Without this, sync sees two equal collections and sends nothing.
+        _db(col).execute("update col set mod = ?", int(time.time() * 1000))
+
+    # Choosing cards
+
+    def _choose_cards(self, col: Collection) -> CardFile:
+        now = time.time()
+        first_day_start = col._backend.sched_timing_today().next_day_at - SECONDS_PER_DAY
+        roots = [self._deck_id(col, name) for name in self._config.decks]
+        decks, deck_index = self._deck_table(col, roots)
+
+        cards: list[Card] = []
+        for day in range(self._config.days):
+            noon = first_day_start + day * SECONDS_PER_DAY + SECONDS_PER_DAY // 2
+            with self._clock.at(now if day == 0 else noon):
+                for root in roots:
+                    chosen = self._queue(col, root)
+                    if day == 0:
+                        chosen += self._later_today(col, root, {card_id for card_id, _ in chosen})
+                    for card_id, states in chosen:
+                        cards.append(self._card(col, card_id, states, day, deck_index))
+                    # Out of the way, so that the next day brings the next cards.
+                    if chosen:
+                        col.sched.suspend_cards([CardId(card_id) for card_id, _ in chosen])
+        if len(cards) > MAX_CARDS:
+            log.warning("leaving out %d cards over the limit", len(cards) - MAX_CARDS)
+        log.info("card file: %d cards", len(cards))
+        return CardFile(
+            set_id=secrets.randbelow(0xFFFFFFFF) + 1,
+            created_at=int(now),
+            first_day_start=first_day_start,
+            day_count=self._config.days,
+            learn_ahead_secs=col.get_preferences().scheduling.learn_ahead_secs,
+            decks=decks,
+            cards=cards[:MAX_CARDS],
+        )
+
+    def _queue(self, col: Collection, root: DeckId) -> list[tuple[int, SchedulingStates]]:
+        """What Anki would show now, in Anki's order and within its limits."""
+        col.decks.set_current(root)
+        assert isinstance(col.sched, Scheduler)
+        queued = col.sched.get_queued_cards(fetch_limit=MAX_CARDS)
+        return [(q.card.id, q.states) for q in queued.cards]
+
+    def _later_today(self, col: Collection, root: DeckId, seen: set[int]) -> list[tuple[int, SchedulingStates]]:
+        """Learning cards due later today, which Anki's queue leaves out until then."""
+        ids = _db(col).list(
+            f"select id from cards where queue = {QUEUE_TYPE_LRN} "
+            f"and did in {_id_list(col.decks.deck_and_child_ids(root))} order by due"
+        )
+        return [(i, col._backend.get_scheduling_states(i)) for i in ids if i not in seen]
+
+    def _card(
+        self, col: Collection, card_id: int, states: SchedulingStates, day: int, deck_index: dict[int, int]
+    ) -> Card:
+        card = col.get_card(CardId(card_id))
+        content = self._content(card)
+        return Card(
+            card_id=card_id,
+            deck=deck_index[card.did],
+            day=day,
+            kind=card.type,
+            question=content.question,
+            answer=content.answer,
+            hint=content.hint,
+            hint_shown_chars=content.hint_shown_chars,
+            hint_on_request=content.hint_on_request,
+            answer_replaces_question=content.answer_replaces_question,
+            next=[_interval(state) for state in _next_states(states)],
+            labels=[_clean_label(label) for label in col._backend.describe_next_states(states)],
+            due_at=card.due if card.queue == QUEUE_TYPE_LRN else 0,
+            steps_left=card.left % 1000,
+        )
+
+    def _content(self, card: AnkiCard) -> Content:
+        note_type, template = str(card.note_type()["name"]), str(card.template()["name"])
+        layout = self._config.layouts.get((note_type, template))
+        if layout is None:
+            output = card.render_output()
+            return render_templates(output.question_text, output.answer_text)
+        fields = dict(card.note().items())
+        missing = layout.field_names() - fields.keys()
+        if missing:
+            raise EngineError(f"note type {note_type!r} has no field {sorted(missing)}; check config.toml")
+        return render_layout(layout, fields, card.ivl if card.type == CARD_TYPE_REV else 0)
+
+    def _deck_id(self, col: Collection, name: str) -> DeckId:
+        deck_id = col.decks.id_for_name(name)
+        if deck_id is None:
+            raise EngineError(f"the collection has no deck named {name!r}")
+        return deck_id
+
+    def _deck_table(self, col: Collection, roots: Sequence[DeckId]) -> tuple[list[Deck], dict[int, int]]:
+        decks: list[Deck] = []
+        index: dict[int, int] = {}
+        for root in roots:
+            # Sorted by name, so parents come first.
+            names = sorted((col.decks.name(i), i) for i in col.decks.deck_and_child_ids(root))
+            for name, deck_id in names:
+                if deck_id in index:
+                    continue
+                parents = [index[p["id"]] for p in col.decks.parents(deck_id) if p["id"] in index]
+                index[deck_id] = len(decks)
+                decks.append(self._deck(col, deck_id, name, parents[-1] if parents else None))
+        if len(decks) > MAX_DECKS:
+            raise EngineError(f"{len(decks)} decks are more than the reader's {MAX_DECKS}")
+        return decks, index
+
+    def _deck(self, col: Collection, deck_id: DeckId, name: str, parent: int | None) -> Deck:
+        update = col.decks.get_deck_configs_for_update(deck_id)
+        current = update.current_deck
+        config = next(c.config for c in update.all_config if c.config.id == current.config_id).config
+        limits = current.limits
+        return Deck(
+            name=name.rsplit("::", 1)[-1],
+            parent=parent,
+            new_per_day=limits.new if limits.HasField("new") else config.new_per_day,
+            reviews_per_day=limits.review if limits.HasField("review") else config.reviews_per_day,
+            learn_steps=[round(minutes * 60) for minutes in config.learn_steps],
+            relearn_steps=[round(minutes * 60) for minutes in config.relearn_steps],
+        )
+
+
+_SYNCED = (SyncCollectionResponse.NO_CHANGES, SyncCollectionResponse.NORMAL_SYNC)
+
+
+def _db(col: Collection) -> DBProxy:
+    assert col.db is not None  # only while closed
+    return col.db
+
+
+def _id_list(ids: Sequence[int]) -> str:
+    return "(" + ",".join(str(int(i)) for i in ids) + ")"
+
+
+def _next_states(states: SchedulingStates) -> list[SchedulingState]:
+    return [states.again, states.hard, states.good, states.easy]
+
+
+def _interval(state: SchedulingState) -> int:
+    """Days if positive, seconds if negative, as the card file wants them."""
+    if state.WhichOneof("kind") == "filtered":
+        filtered = state.filtered
+        if filtered.WhichOneof("kind") != "rescheduling":
+            return 0
+        normal = filtered.rescheduling.original_state
+    else:
+        normal = state.normal
+    kind = normal.WhichOneof("kind")
+    if kind == "review":
+        return max(1, normal.review.scheduled_days)
+    if kind == "learning":
+        return -max(1, normal.learning.scheduled_secs)
+    if kind == "relearning":
+        return -max(1, normal.relearning.learning.scheduled_secs)
+    return 0
+
+
+def _clean_label(label: str) -> str:
+    """Drops the invisible direction marks Anki puts around numbers."""
+    return label.replace("\u2068", "").replace("\u2069", "")

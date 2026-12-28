@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked
+      - run: uv run ruff check --output-format=github .
+      - run: uv run ruff format --check --diff .
+      - run: uv run mypy
+
+  test:
+    name: Tests (sync server ${{ matrix.server }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # The version of the homelab's sync server, and the version used here.
+        server: ["26.9.3", "26.11"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked
+      - run: |
+          uv venv --python 3.13 /tmp/server
+          uv pip install --python /tmp/server/bin/python "anki==${{ matrix.server }}"
+      - run: bin/test
+        env:
+          SYNC_SERVER_PYTHON: /tmp/server/bin/python
+
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - run: docker build -t app .
+      - name: Start it and check that a worker runs
+        run: |
+          token=$(openssl rand -hex 32)
+          docker run -d --name app --tmpfs /data:mode=1777 -p 5000:5000 -e READER_TOKEN="$token" \
+            -e ANKI_SYNC_URL=http://127.0.0.1:1/ -e ANKI_SYNC_USERNAME=u -e ANKI_SYNC_PASSWORD=p app
+          for _ in $(seq 20); do curl -fs localhost:5000/healthz && break; sleep 1; done
+          # Nothing answers at that address, so the worker must fail on the network, not before.
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" localhost:5000/api/v1/cards)" = 502
+          docker logs app 2>&1 | tee /dev/stderr | grep -q NetworkError

@@ -1,0 +1,7 @@
+#!/bin/sh
+# Runs the tests with the clock shim preloaded. Arguments go to pytest.
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p build
+cc -shared -fPIC -O2 -Wall -Wextra -Werror -o build/clockshim.so native/clockshim.c
+LD_PRELOAD="$PWD/build/clockshim.so" exec "${PYTHON:-.venv/bin/python}" -m pytest "$@"

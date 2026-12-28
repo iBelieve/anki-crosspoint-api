@@ -1,0 +1,70 @@
+# Which decks to send, with all their subdecks, and for how many days.
+decks = ["Bible"]
+days = 7
+
+# When to show the first-letter initials, by the card's interval in days. New
+# and lapsed cards count as 0. These follow the scripts in the Anki templates.
+#   full_until        all of them
+#   start_until       only the first three characters
+#   start_has_button  with a button for the rest
+#   button_until      nothing at first, but with a button
+
+[hints.verse]
+full_until = 13
+start_until = 20
+start_has_button = true
+
+[hints.basic]
+full_until = 14
+start_until = 21
+button_until = 35
+
+[hints.sorted]
+full_until = 5
+start_until = 10
+button_until = 20
+
+[hints.always]
+full_until = 100000
+
+# How to build a card from its note's fields. A line is left out when all its
+# fields are empty. Note types not listed here use their Anki template, without
+# its scripts; that is enough for plain front-and-back cards.
+
+[[layouts]]
+note_type = "Bible Verse"
+template = "Verse Text"
+question = ["{Reference}"]
+answer = ["<b>{Topic}</b>", "{Verse}", "<i>{Notes}</i>"]
+initials = "Verse"
+hint = "verse"
+
+[[layouts]]
+note_type = "Bible Verse"
+template = "Verse Reference"
+question = ["<i>Where is this verse?</i>", "{Verse}"]
+answer = ["<b>{Topic}</b>", "{Reference}", "<i>{Notes}</i>"]
+
+[[layouts]]
+note_type = "Basic (with initials)"
+template = "Card 1"
+question = ["{Front}"]
+answer = ["{Back}"]
+initials = "Back"
+hint = "basic"
+
+[[layouts]]
+note_type = "Basic (with initials, sorted)"
+template = "Card 1"
+question = ["{Front}"]
+answer = ["{Back}"]
+initials = "Back"
+hint = "sorted"
+
+[[layouts]]
+note_type = "Hymn Verse"
+template = "Card 1"
+question = ["{Hymn Name and Stanza}", "<i>{Hymnal and Hymn Number}</i>"]
+answer = ["{Text}"]
+initials = "Text"
+hint = "always"
