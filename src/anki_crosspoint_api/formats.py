@@ -202,19 +202,19 @@ def read_answer_log(data: bytes) -> tuple[list[Answer], int]:
         raise FormatError(f"answer log version {version} is not supported")
 
     answers: list[Answer] = []
-    damaged = 0
+    sent = damaged = 0
     end = len(data) - (len(data) - _LOG_HEADER.size) % _ANSWER.size
     for offset in range(_LOG_HEADER.size, end, _ANSWER.size):
         card_id, answered_at_ms, set_id, taken_ms, rating, crc = _ANSWER.unpack_from(data, offset)
         if crc != zlib.crc32(data[offset : offset + _ANSWER.size - 4]) or rating > RECORD_SENDING:
             damaged += 1
         elif rating == RECORD_SENDING:
-            continue
+            sent = len(answers)
         elif rating != RECORD_UNDO:
             answers.append(Answer(card_id, answered_at_ms, taken_ms, rating, set_id))
         else:
             key = (card_id, answered_at_ms, set_id)
-            for i in reversed(range(len(answers))):
+            for i in reversed(range(sent, len(answers))):
                 if (answers[i].card_id, answers[i].answered_at_ms, answers[i].set_id) == key:
                     del answers[i]
                     break

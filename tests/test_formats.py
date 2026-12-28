@@ -77,6 +77,12 @@ def test_skips_damaged_and_partial_records():
     assert damaged == 1
 
 
+def test_an_answer_already_sent_cannot_be_undone():
+    given = f.Answer(1, 1000, 0, 3)
+    records = [given, f.Answer(0, 0, 0, f.RECORD_SENDING), f.Answer(1, 1000, 0, f.RECORD_UNDO)]
+    assert f.read_answer_log(f.write_answer_log(records)) == ([given], 0)
+
+
 def test_an_empty_or_cut_off_log_has_no_answers():
     assert f.read_answer_log(b"") == ([], 0)
     assert f.read_answer_log(b"CFA1") == ([], 0)
