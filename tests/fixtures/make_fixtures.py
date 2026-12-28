@@ -47,7 +47,8 @@ CARDS = f.CardFile(
 ANSWERS = [
     f.Answer(1_600_000_000_123, 1_700_000_100_000, 4321, 3, SET_ID),
     f.Answer(1_600_000_000_456, 1_700_000_200_000, 1234, 1, SET_ID),
-    f.Answer(1_600_000_000_456, 1_700_000_200_000, 1234, 0, SET_ID),
+    f.Answer(1_600_000_000_456, 1_700_000_200_000, 1234, f.RECORD_UNDO, SET_ID),
+    f.Answer(0, 0, 0, f.RECORD_SENDING, 0),
 ]
 
 if __name__ == "__main__":

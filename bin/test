@@ -4,4 +4,6 @@ set -eu
 cd "$(dirname "$0")/.."
 mkdir -p build
 cc -shared -fPIC -O2 -Wall -Wextra -Werror -o build/clockshim.so native/clockshim.c
+# As the homelab does; Anki starts new days by the local clock.
+export TZ=America/Chicago
 LD_PRELOAD="$PWD/build/clockshim.so" exec "${PYTHON:-.venv/bin/python}" -m pytest "$@"

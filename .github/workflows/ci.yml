@@ -46,7 +46,7 @@ jobs:
       - name: Start it and check that a worker runs
         run: |
           token=$(openssl rand -hex 32)
-          docker run -d --name app --tmpfs /data:mode=1777 -p 5000:5000 -e READER_TOKEN="$token" \
+          docker run -d --name app --tmpfs /data:mode=1777 -p 5000:5000 -e READER_TOKEN="$token" -e TZ=America/Chicago \
             -e ANKI_SYNC_URL=http://127.0.0.1:1/ -e ANKI_SYNC_USERNAME=u -e ANKI_SYNC_PASSWORD=p app
           for _ in $(seq 20); do curl -fs localhost:5000/healthz && break; sleep 1; done
           # Nothing answers at that address, so the worker must fail on the network, not before.

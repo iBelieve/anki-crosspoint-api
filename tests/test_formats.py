@@ -18,7 +18,9 @@ def card(**changes):
 
 
 def card_file(decks, cards=(), set_id=1):
-    return f.CardFile(set_id, 0, 0, 7, 1200, decks, cards)
+    return f.CardFile(
+        set_id=set_id, created_at=0, first_day_start=0, day_count=7, learn_ahead_secs=1200, decks=decks, cards=cards
+    )
 
 
 # The reader's tests use copies of both files, so a change here breaks the reader.

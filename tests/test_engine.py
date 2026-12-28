@@ -68,7 +68,8 @@ class Desktop:
 def desktop(tmp_path, sync_url, clock):
     desktop = Desktop(tmp_path / "desktop.anki2", sync_url, clock)
     desktop.col.set_config("fsrs", True)
-    desktop.col.decks.id("Memory::Verses")
+    with clock.at(time.time() - 100 * DAY):
+        desktop.col.decks.id("Memory::Verses")
     yield desktop
     desktop.col.close()
 
@@ -257,7 +258,139 @@ def test_never_uploads_to_an_empty_server(make_engine):
         engine.build_cards()
 
 
+def day_start(desktop):
+    return desktop.col._backend.sched_timing_today().next_day_at - DAY
+
+
+def set_limits(desktop, new, reviews=200):
+    config = desktop.col.decks.config_dict_for_deck_id(desktop.col.decks.id("Memory"))
+    config["new"]["perDay"], config["rev"]["perDay"] = new, reviews
+    desktop.col.decks.update_config(config)
+    return config
+
+
+def new_on_day_0(make_engine):
+    return sum(c["day"] == 0 and c["kind"] == f.KIND_NEW for c in read_cards(make_engine().build_cards())[1])
+
+
+def test_yesterdays_answers_keep_todays_counts(desktop, make_engine):
+    cards = [desktop.add(f"n{i}", days_ago=3) for i in range(8)]
+    set_limits(desktop, 2)
+    now = max(time.time() - 5, day_start(desktop) + 1)
+    desktop.answer(cards[0], 4, now)
+    desktop.answer(cards[1], 4, now + 1)
+    desktop.sync(upload=True)
+    assert new_on_day_0(make_engine) == 0
+    make_engine().replay_answers([answer(cards[2], 4, now - DAY)])
+    assert new_on_day_0(make_engine) == 0
+
+
+def test_todays_answers_count_on_other_devices(desktop, make_engine):
+    cards = [desktop.add(f"n{i}", days_ago=3) for i in range(8)]
+    set_limits(desktop, 5)
+    desktop.sync(upload=True)
+    make_engine().build_cards()
+    start = max(time.time() - 60, day_start(desktop) + 1)
+    desktop.answer(cards[0], 4, start + 5)
+    desktop.sync()
+    make_engine().replay_answers([answer(card, 4, start + i) for i, card in enumerate(cards[1:4])])
+    desktop.sync()
+    assert desktop.col.decks.get(desktop.col.decks.id("Memory::Verses"))["newToday"][1] == 4
+    assert desktop.col.sched.deck_due_tree(desktop.col.decks.id("Memory")).new_count == 1
+
+
+def test_yesterdays_answers_do_not_bury_siblings_today(desktop, make_engine):
+    config = set_limits(desktop, 20)
+    config["new"]["bury"] = True
+    desktop.col.decks.update_config(config)
+    with desktop.clock.at(time.time() - 3 * DAY):
+        note = desktop.col.new_note(desktop.col.models.by_name("Basic (and reversed card)"))
+        note["Front"], note["Back"] = "a", "b"
+        desktop.col.add_note(note, desktop.col.decks.id("Memory::Verses"))
+    first, second = note.card_ids()
+    desktop.sync(upload=True)
+    make_engine().replay_answers([answer(first, 4, time.time() - DAY)])
+    desktop.sync()
+    assert desktop.schedule(second)[1] == 0
+
+
+def test_only_a_later_review_or_manual_change_keeps_the_schedule(desktop, make_engine):
+    moved, rescheduled = review_card(desktop, "m"), review_card(desktop, "r")
+    now_ms = int(time.time() * 1000)
+    for card, kind in ((moved, 4), (rescheduled, 5)):
+        desktop.col.db.execute("insert into revlog values (?, ?, -1, 0, 5, 5, 2500, 0, ?)", now_ms - kind, card, kind)
+    desktop.sync(upload=True)
+    at = time.time() - 3600
+    result = make_engine().replay_answers([answer(moved, 3, at), answer(rescheduled, 3, at + 1)])
+    assert (result["history_only"], result["replayed"]) == (1, 1)
+
+
+def test_cards_in_filtered_decks_are_answered_in_their_own_deck(desktop, make_engine):
+    card = review_card(desktop, "r")
+    before = desktop.schedule(card)
+    filtered = desktop.col.decks.new_filtered("Memory::Cram")
+    deck = desktop.col.decks.get(filtered)
+    deck["terms"], deck["resched"] = [["", 100, 0]], False
+    desktop.col.decks.save(deck)
+    desktop.col.sched.rebuild_filtered_deck(filtered)
+    assert desktop.col.get_card(card).did == filtered
+    desktop.sync(upload=True)
+
+    decks, cards = read_cards(make_engine(days=1).build_cards())
+    assert [deck[0] for deck in decks] == ["Memory", "Verses"]
+    assert all(c["deck"] == 1 for c in cards)
+    assert make_engine().replay_answers([answer(card, 3, time.time() - 60)])["replayed"] == 1
+    desktop.sync()
+    assert desktop.col.get_card(card).did == desktop.col.decks.id("Memory::Verses")
+    assert desktop.schedule(card)[3] > before[3]
+    assert desktop.schedule(card)[5] == before[5] + 1
+
+
+def test_two_answers_in_the_same_millisecond(desktop, make_engine):
+    first, second, third = (review_card(desktop, front) for front in "abc")
+    desktop.sync(upload=True)
+    at = time.time() - 60
+    desktop.answer(third, 3, at + 10)
+    desktop.sync()
+    answers = [answer(card, 3, at) for card in (first, second, third)]
+    result = make_engine().replay_answers(answers)
+    assert (result["replayed"], result["history_only"]) == (2, 1)
+    assert make_engine().replay_answers(answers)["already_recorded"] == 3
+
+
+def test_another_sync_account_starts_afresh(desktop, make_engine, tmp_path):
+    desktop.add("n")
+    desktop.sync(upload=True)
+    make_engine().build_cards()
+    engine = make_engine()
+    (tmp_path / "data/sync-account").write_text("http://trial/\nreader\n")
+    engine._path.write_bytes(b"the trial collection")
+    assert len(read_cards(engine.build_cards())[1]) == 1
+
+
 # Cards
+
+
+def test_one_overlong_card_does_not_stop_the_rest(desktop, make_engine):
+    good = desktop.add("good")
+    desktop.add("long", "word " * 4000)
+    desktop.sync(upload=True)
+    assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [good]
+
+
+def test_a_higher_limit_for_today_reaches_the_reader(desktop, make_engine):
+    for i in range(10):
+        desktop.add(f"n{i}")
+    set_limits(desktop, 2)
+    today = desktop.col._backend.sched_timing_today().days_elapsed
+    for name in ("Memory", "Memory::Verses"):
+        deck = desktop.col.decks.by_name(name)
+        deck["newLimitToday"] = {"limit": 8, "today": today}
+        desktop.col.decks.save(deck)
+    desktop.sync(upload=True)
+    decks, cards = read_cards(make_engine().build_cards())
+    assert sum(c["day"] == 0 for c in cards) == 8
+    assert decks[1][2] == 8
 
 
 def test_card_file_holds_the_coming_days_within_the_limits(desktop, make_engine):

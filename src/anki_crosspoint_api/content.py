@@ -147,13 +147,16 @@ def to_markup(html: str) -> str:
     return "<br/>".join(lines)
 
 
-def to_text(html: str) -> str:
-    return "\n".join("".join(text for text, _ in line) for line in _clean_lines(html))
+def to_text(html: str, *, superscripts: bool = True) -> str:
+    return "\n".join(
+        "".join(text for text, tags in line if superscripts or "sup" not in tags) for line in _clean_lines(html)
+    )
 
 
 def initials(html: str) -> str:
     """The first letter of every word: "For God so loved," becomes "FGsl,"."""
-    text = to_text(html).replace("[", "").replace("]", "")
+    # Superscripts are verse numbers, which would swallow the word after them.
+    text = to_text(html, superscripts=False).replace("[", "").replace("]", "")
     return _SPACE_BETWEEN_LETTERS.sub("", _WORD.sub(r"\1", text))
 
 

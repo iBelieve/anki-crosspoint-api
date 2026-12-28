@@ -19,15 +19,19 @@ MAX_STEPS = 6
 NO_DECK = 0xFFFF
 
 KIND_NEW, KIND_LEARNING, KIND_REVIEW, KIND_RELEARNING = range(4)
+FILE_FLAG_NEW_IGNORES_REVIEW_LIMIT = 1
 FLAG_HINT_ON_REQUEST = 1
 FLAG_ANSWER_REPLACES_QUESTION = 2
 
-_HEADER = struct.Struct("<4sHHIIIIIIIIB23x")
+_HEADER = struct.Struct("<4sHHIIIIIIIIBB22x")
 _DECK = struct.Struct("<IHHHHBBH6I6I")
 _CARD = struct.Struct("<qIHHHHHBBIBBH4i12s12s12s12s")
 _LOG_HEADER = struct.Struct("<4sHH8x")
 _ANSWER = struct.Struct("<qqIIB3xI")
 _CRC_OFFSET = 16
+
+RECORD_UNDO = 0
+RECORD_SENDING = 5  # written before an upload; only the reader needs it
 
 assert _HEADER.size == 64
 assert _DECK.size == 64
@@ -68,13 +72,14 @@ class Card:
     steps_left: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class CardFile:
     set_id: int
     created_at: int
     first_day_start: int
     day_count: int
     learn_ahead_secs: int
+    new_ignores_review_limit: bool = False
     decks: Sequence[Deck] = field(default_factory=list)
     cards: Sequence[Card] = field(default_factory=list)
 
@@ -93,6 +98,10 @@ def _text(value: str) -> bytes:
     if len(data) > MAX_TEXT_BYTES:
         raise FormatError(f"text of {len(data)} bytes is over {MAX_TEXT_BYTES}")
     return data
+
+
+def text_fits(card: Card) -> bool:
+    return all(len(text.encode()) <= MAX_TEXT_BYTES for text in (card.question, card.answer, card.hint))
 
 
 def _u16(value: int) -> int:
@@ -175,6 +184,7 @@ def write_card_file(content: CardFile) -> bytes:
         content.learn_ahead_secs,
         len(text),
         content.day_count,
+        FILE_FLAG_NEW_IGNORES_REVIEW_LIMIT * content.new_ignores_review_limit,
     )
     out = bytearray(header + decks + cards + text)
     struct.pack_into("<I", out, _CRC_OFFSET, zlib.crc32(out))
@@ -196,9 +206,11 @@ def read_answer_log(data: bytes) -> tuple[list[Answer], int]:
     end = len(data) - (len(data) - _LOG_HEADER.size) % _ANSWER.size
     for offset in range(_LOG_HEADER.size, end, _ANSWER.size):
         card_id, answered_at_ms, set_id, taken_ms, rating, crc = _ANSWER.unpack_from(data, offset)
-        if crc != zlib.crc32(data[offset : offset + _ANSWER.size - 4]) or rating > 4:
+        if crc != zlib.crc32(data[offset : offset + _ANSWER.size - 4]) or rating > RECORD_SENDING:
             damaged += 1
-        elif rating:
+        elif rating == RECORD_SENDING:
+            continue
+        elif rating != RECORD_UNDO:
             answers.append(Answer(card_id, answered_at_ms, taken_ms, rating, set_id))
         else:
             key = (card_id, answered_at_ms, set_id)
@@ -210,7 +222,7 @@ def read_answer_log(data: bytes) -> tuple[list[Answer], int]:
 
 
 def write_answer_log(records: Sequence[Answer]) -> bytes:
-    """What the reader writes. A rating of 0 is an undo. Used by tests and tools."""
+    """What the reader writes. A rating can also be RECORD_UNDO or RECORD_SENDING. Used by tests and tools."""
     out = bytearray(_LOG_HEADER.pack(b"CFA1", ANSWER_LOG_VERSION, _ANSWER.size))
     for r in records:
         body = _ANSWER.pack(r.card_id, r.answered_at_ms, r.set_id, r.taken_ms, r.rating, 0)[:-4]

@@ -45,6 +45,7 @@ def test_markup(html, expected):
         ("one<br>&nbsp;&nbsp;two three", "o\n\u00a0\u00a0tt"),
         ("[He] is good\u2014always; well-known", "Hig\u2014a; w"),
         ("a &amp; b", "a & b"),
+        ("<sup>16</sup>For God so loved", "FGsl"),
     ],
 )
 def test_initials(html, expected):

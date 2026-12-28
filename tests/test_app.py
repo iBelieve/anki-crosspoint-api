@@ -15,6 +15,7 @@ AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 @pytest.fixture
 def client(tmp_path, monkeypatch, sync_url):
+    monkeypatch.setenv("TZ", "America/Chicago")
     monkeypatch.setenv("ANKI_SYNC_URL", sync_url)
     monkeypatch.setenv("ANKI_SYNC_USERNAME", USER)
     monkeypatch.setenv("ANKI_SYNC_PASSWORD", PASSWORD)
@@ -70,10 +71,13 @@ def test_refuses_to_start_with_a_weak_token(tmp_path):
 
 
 def test_the_shipped_config_is_valid():
-    env = {"ANKI_SYNC_URL": "u", "ANKI_SYNC_USERNAME": "n", "ANKI_SYNC_PASSWORD": "secret"}
+    env = {"TZ": "America/Chicago", "ANKI_SYNC_URL": "u", "ANKI_SYNC_USERNAME": "n", "ANKI_SYNC_PASSWORD": "secret"}
     config = load_config(Path(__file__).parent.parent / "config.toml", env)
     assert config.days == 7
     assert config.layouts[("Bible Verse", "Verse Text")].hint.start_has_button
     assert "secret" not in repr(config)
     with pytest.raises(ConfigError, match="ANKI_SYNC_PASSWORD"):
         load_config(Path(__file__).parent.parent / "config.toml", {**env, "ANKI_SYNC_PASSWORD": ""})
+    for zone in ("", "Mars/Base", "../etc"):
+        with pytest.raises(ConfigError, match="TZ"):
+            load_config(Path(__file__).parent.parent / "config.toml", {**env, "TZ": zone})

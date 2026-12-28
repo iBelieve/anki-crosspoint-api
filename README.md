@@ -44,6 +44,7 @@ to build a card from each note type.
 
 | Variable | Meaning |
 |---|---|
+| `TZ` | your time zone, such as `America/Chicago`; Anki starts new days by it |
 | `ANKI_SYNC_URL` | the sync server, such as `http://anki.example.com/` |
 | `ANKI_SYNC_USERNAME`, `ANKI_SYNC_PASSWORD` | the Anki sync account |
 | `READER_TOKEN` | at least 32 characters; make one with `openssl rand -hex 32` |
@@ -52,13 +53,15 @@ to build a card from each note type.
 
 ## Deploying with Dokku
 
-Try it first with a copy of the collection on a separate sync server.
+Try it first with a copy of the collection on a separate sync server. When
+`ANKI_SYNC_URL` changes, the service drops its collection and downloads the new
+one.
 
 ```sh
 dokku apps:create flashcards
 dokku storage:ensure-directory flashcards
 dokku storage:mount flashcards /var/lib/dokku/data/storage/flashcards:/data
-dokku config:set flashcards ANKI_SYNC_URL=... ANKI_SYNC_USERNAME=... ANKI_SYNC_PASSWORD=... READER_TOKEN=...
+dokku config:set flashcards TZ=America/Chicago ANKI_SYNC_URL=... ANKI_SYNC_USERNAME=... ANKI_SYNC_PASSWORD=... READER_TOKEN=...
 dokku nginx:set flashcards proxy-read-timeout 300s
 dokku ps:scale flashcards web=1
 dokku checks:disable flashcards

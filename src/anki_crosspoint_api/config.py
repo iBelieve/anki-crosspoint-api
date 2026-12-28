@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 MAX_DAYS = 14
 _LAYOUT_FIELD = re.compile(r"\{([^{}]+)\}")
@@ -66,6 +67,12 @@ def load_config(path: Path, env: Mapping[str, str] = os.environ) -> Config:
         raise ConfigError(f"{path}: {error!r}") from error
     if not decks or not 1 <= days <= MAX_DAYS:
         raise ConfigError(f"{path}: needs at least one deck, and 1 to {MAX_DAYS} days")
+    # Anki starts a new day by the local clock, so UTC would put evening answers
+    # on the wrong day.
+    try:
+        ZoneInfo(_required(env, "TZ"))
+    except (KeyError, ValueError, OSError) as error:
+        raise ConfigError(f"TZ: unknown time zone {env['TZ']!r}") from error
     sync = SyncServer(
         url=_required(env, "ANKI_SYNC_URL"),
         username=_required(env, "ANKI_SYNC_USERNAME"),
