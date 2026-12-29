@@ -1183,6 +1183,47 @@ def test_every_deck_has_as_many_cards_as_in_anki(desktop, make_engine, clock):
     assert (counts["Memory"][1], counts["Catechism"][1], counts["Psalms"][1]) == (3, 5, 3)
 
 
+def test_a_subdeck_brings_no_sibling_of_a_card_for_the_same_day(desktop, make_engine):
+    col = desktop.col
+    note = col.new_note(col.models.by_name("Basic (and reversed card)"))
+    note["Front"], note["Back"] = "text", "reference"
+    col.add_note(note, col.decks.id("Memory::A"))
+    first, second = note.card_ids()
+    col.set_deck([second], col.decks.id("Memory::B"))
+    for bury in (True, False):
+        config = col.decks.config_dict_for_deck_id(col.decks.id("Memory"))
+        config["new"]["bury"] = bury
+        col.decks.update_config(config)
+        desktop.sync(upload=True)
+        _, cards = read_cards(make_engine().build_cards())
+        assert {c["id"]: c["day"] for c in cards} == {first: 0, second: 1 if bury else 0}
+
+
+def test_limits_from_the_top_hold_for_subdecks_too(desktop, make_engine):
+    set_limits(desktop, 2)
+    desktop.col.set_config("applyAllParentLimits", True)
+    for name in ("Memory::A", "Memory::B"):
+        for i in range(4):
+            desktop.add(f"{name}{i}", deck=name)
+    desktop.sync(upload=True)
+    _, cards = read_cards(make_engine().build_cards())
+    assert sum(c["day"] == 0 for c in cards) == 2
+
+
+def test_cards_for_subdecks_leave_room_for_the_whole_week(desktop, make_engine, monkeypatch):
+    monkeypatch.setattr("anki_crosspoint_api.engine.MAX_CARDS", 20)
+    set_limits(desktop, 2)
+    for name in ("Memory::A", "Memory::B", "Memory::C"):
+        for i in range(9):
+            desktop.add(f"{name}{i}", deck=name)
+    desktop.sync(upload=True)
+    _, cards = read_cards(make_engine().build_cards())
+    per_day = [sum(c["day"] == day for c in cards) for day in range(7)]
+    assert per_day[0] == 6
+    assert min(per_day) >= 2
+    assert len(cards) == 20
+
+
 def test_a_higher_limit_for_today_reaches_the_reader(desktop, make_engine):
     for i in range(10):
         desktop.add(f"n{i}")

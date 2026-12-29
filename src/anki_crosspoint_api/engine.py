@@ -24,8 +24,11 @@ from anki.cards import CardId
 from anki.consts import (
     CARD_TYPE_REV,
     MODEL_STD,
+    QUEUE_TYPE_DAY_LEARN_RELEARN,
     QUEUE_TYPE_LRN,
     QUEUE_TYPE_MANUALLY_BURIED,
+    QUEUE_TYPE_NEW,
+    QUEUE_TYPE_REV,
     QUEUE_TYPE_SIBLING_BURIED,
     QUEUE_TYPE_SUSPENDED,
     REVLOG_CRAM,
@@ -547,6 +550,8 @@ class Engine:
             if deck["dyn"]:
                 col.sched.empty_filtered_deck(DeckId(deck["id"]))
         decks, deck_index = self._deck_table(col, roots)
+        # Anki's option "Limits start from top".
+        own_limits_ignored = bool(col.get_config("applyAllParentLimits", False))
 
         cards: list[Card] = []
         notes: dict[int, int] = {}
@@ -561,13 +566,12 @@ class Engine:
                     chosen |= self._queue(col, root)
                     if day == 0:
                         chosen |= self._later_today(col, root, chosen)
-                # A deck opened on its own has its own limits, so it can show cards that
-                # the deck above it has no room for. They come last, so that the reader
-                # does not count them for that one.
-                for deck_id in deck_index:
-                    if deck_id not in roots:
-                        for card_id, states in self._queue(col, DeckId(deck_id)).items():
-                            chosen.setdefault(card_id, states)
+                # The coming days need about as many cards as this one.
+                room = MAX_CARDS - len(cards) - (self._config.days - day) * len(chosen)
+                if room > 0 and not own_limits_ignored:
+                    subdecks = [DeckId(i) for i in deck_index if i not in roots]
+                    extra = self._extra_cards(col, subdecks, chosen)
+                    chosen |= dict(list(extra.items())[:room])
                 cards += [
                     self._card(col, card_id, states, day, day_start, deck_index, notes)
                     for card_id, states in chosen.items()
@@ -601,6 +605,38 @@ class Engine:
         assert isinstance(col.sched, Scheduler)
         queued = col.sched.get_queued_cards(fetch_limit=MAX_CARDS)
         return {q.card.id: q.states for q in queued.cards}
+
+    def _extra_cards(
+        self, col: Collection, subdecks: Sequence[DeckId], chosen: dict[int, SchedulingStates]
+    ) -> dict[int, SchedulingStates]:
+        """Cards that a deck shows when it is opened on its own, within its own limits,
+        but that the deck above it has no room for. They go after the cards of that
+        one, so that the reader does not count them for it."""
+        # As in Anki, a card stays away on a day when its deck buries it beside a sibling.
+        buried_by_note: dict[int, set[int]] = {}
+
+        def is_buried(card_id: int) -> bool:
+            card = col.get_card(CardId(card_id))
+            config = col.decks.config_dict_for_deck_id(card.did)
+            buried = buried_by_note.setdefault(card.nid, set())
+            result = card.queue in buried
+            if card.queue != QUEUE_TYPE_LRN and not result:
+                options = (
+                    (QUEUE_TYPE_NEW, config["new"]["bury"]),
+                    (QUEUE_TYPE_REV, config["rev"]["bury"]),
+                    (QUEUE_TYPE_DAY_LEARN_RELEARN, config.get("buryInterdayLearning", False)),
+                )
+                buried.update(queue for queue, on in options if on)
+            return result
+
+        for card_id in chosen:
+            is_buried(card_id)
+        extra: dict[int, SchedulingStates] = {}
+        for deck_id in subdecks:
+            for card_id, states in self._queue(col, deck_id).items():
+                if card_id not in chosen and card_id not in extra and not is_buried(card_id):
+                    extra[card_id] = states
+        return extra
 
     def _delete_unusable_cards(self, col: Collection, roots: Sequence[DeckId]) -> None:
         """Takes the cards that the reader cannot show out of this copy, before Anki
