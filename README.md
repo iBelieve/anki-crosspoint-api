@@ -68,9 +68,19 @@ dokku config:set flashcards TZ=America/Chicago ANKI_SYNC_URL=... ANKI_SYNC_USERN
 dokku nginx:set flashcards proxy-read-timeout 300s
 dokku ps:scale flashcards web=1
 dokku checks:disable flashcards
+dokku domains:set flashcards flashcards.example.com
 ```
 
-Then push this repository to the app. Only one copy may run at a time, because
+Then push this repository to the app and turn on HTTPS. The reader accepts only
+certificates from Let's Encrypt. An address that is not reachable from the
+internet needs the plugin's DNS challenge.
+
+```sh
+dokku letsencrypt:enable flashcards
+dokku ports:report flashcards   # should list http:80:5000 and https:443:5000
+```
+
+Only one copy may run at a time, because
 Anki locks the collection; that is why zero-downtime deploys are turned off.
 
 ## Development

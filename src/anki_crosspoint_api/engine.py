@@ -12,7 +12,7 @@ import shutil
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from anki.collection import Collection
@@ -89,6 +89,10 @@ class ReplayResult:
     outdated: int = 0  # actions on a card or note that Anki changed since
     actions: int = 0  # buried, suspended, flagged or marked on the reader
     skipped: int = 0  # the card is gone, or the time cannot be right
+    not_tried: list[Answer] = field(default_factory=list, repr=False)  # the skipped ones that may work later
+
+    def counts(self) -> dict[str, int]:
+        return {name: value for name, value in asdict(self).items() if name != "not_tried"}
 
 
 class Engine:
@@ -107,9 +111,9 @@ class Engine:
                 # A full upload from another device can come in between. The next
                 # attempt downloads that collection and replays onto it.
                 if self._sync(col) in _SYNCED:
-                    self._remember_actions(answers)
+                    self._remember_actions([a for a in answers if a not in result.not_tried])
                     log.info("answers: %s", result)
-                    return asdict(result)
+                    return result.counts()
         raise EngineError("the sync server kept asking for a full sync")
 
     def build_cards(self) -> bytes:
@@ -152,6 +156,7 @@ class Engine:
         if not marker.exists() or marker.read_text() != account:
             for old in self._data_dir.glob("collection.anki2*"):
                 old.unlink()
+            self._forget_actions()
             marker.write_text(account)
         with self._open(self._path) as col:
             yield col
@@ -167,6 +172,8 @@ class Engine:
             raise EngineError("the sync server has no collection; sync Anki with it first")
         if required not in _SYNCED:
             log.info("downloading the whole collection")
+            # It may lack what was done here before, and the reader may send that again.
+            self._forget_actions()
             # This drops local changes, but only answers the reader still has.
             col.close_for_full_sync()
             try:
@@ -199,9 +206,11 @@ class Engine:
             elif not -MAX_FUTURE_SECS <= age <= MAX_AGE_SECS:
                 log.warning("skipped: card %d answered at %d", answer.card_id, answer.answered_at_ms)
                 result.skipped += 1
+                result.not_tried.append(given)
             elif not _db(col).scalar("select 1 from cards where id = ?", answer.card_id):
                 log.warning("skipped: card %d is gone", answer.card_id)
                 result.skipped += 1
+                result.not_tried.append(given)
             elif answer.rating in (RECORD_BURY_CARD, RECORD_BURY_NOTE) and answered_at_ms / 1000 < today:
                 result.outdated += 1  # burying ends with the day it was done on
             else:
@@ -274,7 +283,7 @@ class Engine:
         """For answers from earlier days: they reset the decks' daily counts and
         bury siblings, which by now would have come back."""
         decks = col.decks.all()
-        cards = {row[0]: row[1:] for row in _db(col).all("select id, queue, mod, usn from cards")}
+        cards = {row[0]: row[1:] for row in _db(col).all("select id, queue, mod, usn, flags from cards")}
         buried = set(self._buried(col))
         # Anki remembers which day it is until that day ends, so it would not
         # notice the clock going back.
@@ -292,9 +301,11 @@ class Engine:
         for card_id in newly_buried:
             changed_at = _db(col).scalar("select mod from cards where id = ?", card_id)
             col.sched.unbury_cards([card_id])
-            queue, mod, usn = cards[card_id]
+            queue, mod, usn, flags = cards[card_id]
             if _db(col).scalar("select 1 from revlog where cid = ? and usn = -1", card_id):
                 queue, mod, usn = col.get_card(card_id).queue, changed_at, -1  # answered as well
+            elif _db(col).scalar("select flags from cards where id = ?", card_id) != flags:
+                mod, usn = changed_at, -1  # flagged as well
             _db(col).execute("update cards set queue = ?, mod = ?, usn = ? where id = ?", queue, mod, usn, card_id)
 
     def _buried(self, col: Collection) -> list[CardId]:
@@ -332,17 +343,20 @@ class Engine:
         return review_id
 
     def _schedule_has_moved_on(self, col: Collection, answer: Answer) -> bool:
+        queue = _db(col).scalar("select queue from cards where id = ?", answer.card_id)
+        return queue == QUEUE_TYPE_SUSPENDED or self._reviewed_since(col, answer.card_id, answer.answered_at_ms)
+
+    def _reviewed_since(self, col: Collection, card_id: int, at_ms: int) -> bool:
         # RESCHED is a manual due date or reset. Rescheduling by FSRS has its own
         # type and does not count: nobody looked at the card. Neither does cramming
         # in a filtered deck that leaves the schedule alone; it has no factor.
         newer = _db(col).scalar(
             f"select 1 from revlog where cid = ? and id > ? "
             f"and (type = {REVLOG_RESCHED} or (ease > 0 and not (type = {REVLOG_CRAM} and factor = 0)))",
-            answer.card_id,
-            answer.answered_at_ms,
+            card_id,
+            at_ms,
         )
-        queue = _db(col).scalar("select queue from cards where id = ?", answer.card_id)
-        return bool(newer) or queue == QUEUE_TYPE_SUSPENDED
+        return bool(newer)
 
     def _answer(self, col: Collection, answer: Answer) -> None:
         answered_at_ms = self._free_review_id(col, answer)
@@ -387,9 +401,13 @@ class Engine:
                     return False
                 col.sched.bury_cards(unchanged)
             elif kind in (RECORD_SUSPEND_CARD, RECORD_SUSPEND_NOTE):
-                if not unchanged:
+                # Reviewing a sibling in Anki buries a card and dates it, but nobody
+                # changed the card itself.
+                buried = [c.id for c in cards if c.mod > at and c.queue == QUEUE_TYPE_SIBLING_BURIED]
+                to_suspend = unchanged + [i for i in buried if not self._reviewed_since(col, i, answer.answered_at_ms)]
+                if not to_suspend:
                     return False
-                col.sched.suspend_cards(unchanged)
+                col.sched.suspend_cards(to_suspend)
             elif kind in (RECORD_FLAG_CARD, RECORD_UNFLAG_CARD):
                 # Anki does not date flags, so a newer one cannot be noticed.
                 col.set_user_flag_for_cards(RED_FLAG if kind == RECORD_FLAG_CARD else 0, [card.id])
@@ -416,6 +434,9 @@ class Engine:
         new = self._data_dir / "actions.json.new"
         new.write_text(json.dumps(done))
         new.replace(self._data_dir / "actions.json")
+
+    def _forget_actions(self) -> None:
+        (self._data_dir / "actions.json").unlink(missing_ok=True)
 
     def _taken(self, col: Collection, answer: Answer) -> int:
         return min(answer.taken_ms, col.get_card(CardId(answer.card_id)).time_limit())

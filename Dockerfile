@@ -17,5 +17,4 @@ WORKDIR /app
 # Dokku's default owner for storage folders.
 USER 32767:32767
 ENV HOME=/tmp PYTHONUNBUFFERED=1
-EXPOSE 5000
 CMD ["/app/.venv/bin/anki-crosspoint-api"]

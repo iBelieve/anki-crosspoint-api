@@ -594,6 +594,73 @@ def test_flags_and_marks_go_both_ways(desktop, make_engine):
     assert after(f.RECORD_UNFLAG_CARD, f.RECORD_UNMARK_NOTE) == (0, False, 0)
 
 
+@pytest.mark.parametrize("flag_first", [True, False])
+def test_a_late_flag_survives_the_answer_to_a_sibling(desktop, make_engine, flag_first):
+    pair = add_pair(desktop)
+    bury_siblings(desktop)
+    desktop.sync(upload=True)
+    yesterday = time.time() - DAY
+    records = [answer(pair[1], f.RECORD_FLAG_CARD, yesterday), answer(pair[0], 3, yesterday + 10)]
+    if not flag_first:
+        records = [answer(pair[0], 3, yesterday), answer(pair[1], f.RECORD_FLAG_CARD, yesterday + 10)]
+    assert make_engine().replay_answers(records)["actions"] == 1
+    desktop.sync()
+    assert desktop.col.get_card(pair[1]).user_flag() == 1
+    assert desktop.schedule(pair[1])[1] == 0
+
+
+def test_a_suspended_card_that_anki_buried_since_is_suspended(desktop, make_engine):
+    pair = add_pair(desktop)
+    bury_siblings(desktop)
+    desktop.sync(upload=True)
+    at = just_now(desktop)
+    desktop.answer(pair[0], 3, at + 2)
+    assert desktop.schedule(pair[1])[1] == -2
+    desktop.sync()
+    assert make_engine().replay_answers([answer(pair[1], f.RECORD_SUSPEND_CARD, at)])["actions"] == 1
+    desktop.sync()
+    assert desktop.schedule(pair[1])[1] == -1
+
+
+def test_actions_are_done_again_on_a_replaced_collection(desktop, make_engine):
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    given = [answer(card, f.RECORD_SUSPEND_CARD, time.time() + 2)]
+    make_engine().replay_answers(given)
+    # The desktop never saw it, and its own collection takes the place of the other.
+    desktop.col.models.add_field(model := desktop.col.models.by_name("Basic"), desktop.col.models.new_field("Extra"))
+    desktop.col.models.update_dict(model)
+    desktop.sync(upload=True)
+    assert make_engine().replay_answers(given)["actions"] == 1
+    desktop.sync()
+    assert desktop.schedule(card)[1] == -1
+
+
+def test_actions_are_done_again_for_another_sync_account(desktop, make_engine, tmp_path):
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    given = [answer(card, f.RECORD_SUSPEND_CARD, just_now(desktop))]
+    make_engine().replay_answers(given)
+    (tmp_path / "data/sync-account").write_text("another")
+    make_engine().build_cards()
+    assert not (tmp_path / "data/actions.json").exists()
+
+
+def test_an_action_from_the_future_can_be_sent_again(desktop, make_engine, clock):
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    given = [answer(card, f.RECORD_SUSPEND_CARD, time.time() + 660)]
+    assert make_engine().replay_answers(given)["skipped"] == 1
+    with clock.at(time.time() + 300):
+        assert make_engine().replay_answers(given)["actions"] == 1
+
+
+def bury_siblings(desktop):
+    config = set_limits(desktop, 20)
+    config["new"]["bury"] = config["rev"]["bury"] = True
+    desktop.col.decks.update_config(config)
+
+
 def test_cards_of_one_note_share_a_number(desktop, make_engine):
     config = set_limits(desktop, 20)
     config["new"]["bury"] = False
