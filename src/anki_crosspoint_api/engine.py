@@ -282,9 +282,11 @@ class Engine:
                 log.exception("skipped: card %d answered at %d", answer.card_id, answer.answered_at_ms)
                 result.skipped += 1
             except DBError:
-                # Skip only for a damaged card. After a full disk, for example, the
-                # reader has to keep its answers.
-                if not self._is_damaged(col, answer.card_id):
+                # Skip only for a damaged card, or another one of its note, which Anki
+                # may bury. After a full disk, for example, the reader has to keep its
+                # answers.
+                of_note = "select id from cards where nid = (select nid from cards where id = ?)"
+                if not any(self._is_damaged(col, i) for i in _db(col).list(of_note, answer.card_id)):
                     raise
                 log.exception("skipped: card %d is damaged; use Check Database in Anki", answer.card_id)
                 result.skipped += 1

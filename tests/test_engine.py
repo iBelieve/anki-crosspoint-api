@@ -910,6 +910,15 @@ def test_latex_that_is_not_shown_does_not_matter(desktop, make_engine):
     assert len(read_cards(make_engine().build_cards())[1]) == 1
 
 
+def test_a_damaged_sibling_does_not_stop_other_answers(desktop, make_engine):
+    (first, second), card = add_pair(desktop), desktop.add("b", days_ago=3)
+    desktop.col.db.execute("update cards set ivl = -5 where id = ?", second)
+    desktop.sync(upload=True)
+    at = just_now(desktop)
+    result = make_engine().replay_answers([answer(first, f.RECORD_BURY_NOTE, at), answer(card, 3, at)])
+    assert (result["skipped"], result["replayed"]) == (1, 1)
+
+
 def test_a_note_with_too_few_fields_is_left_out(desktop, make_engine):
     lost, card = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
     desktop.col.db.execute("update notes set flds = 'a' where id = (select nid from cards where id = ?)", lost)
