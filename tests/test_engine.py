@@ -910,13 +910,20 @@ def test_latex_that_is_not_shown_does_not_matter(desktop, make_engine):
     assert len(read_cards(make_engine().build_cards())[1]) == 1
 
 
-def test_a_damaged_sibling_does_not_stop_other_answers(desktop, make_engine):
+@pytest.mark.parametrize("kind", [3, f.RECORD_BURY_NOTE, f.RECORD_SUSPEND_NOTE])
+def test_a_damaged_sibling_does_not_matter(desktop, make_engine, kind):
+    bury_siblings(desktop)
     (first, second), card = add_pair(desktop), desktop.add("b", days_ago=3)
     desktop.col.db.execute("update cards set ivl = -5 where id = ?", second)
     desktop.sync(upload=True)
+    before = desktop.schedule(second), desktop.schedule(first)
     at = just_now(desktop)
-    result = make_engine().replay_answers([answer(first, f.RECORD_BURY_NOTE, at), answer(card, 3, at)])
-    assert (result["skipped"], result["replayed"]) == (1, 1)
+    result = make_engine().replay_answers([answer(first, kind, at), answer(card, 3, at)])
+    assert (result["skipped"], result["replayed"] + result["actions"]) == (0, 2)
+    desktop.sync()
+    assert desktop.schedule(first) != before[1]
+    assert desktop.schedule(second) == before[0]
+    assert desktop.col.db.scalar("select count() from cards where nid < 0") == 0
 
 
 def test_a_note_with_too_few_fields_is_left_out(desktop, make_engine):

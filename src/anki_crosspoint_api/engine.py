@@ -273,7 +273,7 @@ class Engine:
                         self._add_to_history(col, answer)
                         result.history_only += 1
                     else:
-                        self._answer(col, answer)
+                        self._answer_beside_damaged(col, answer)
                         result.replayed += 1
                         replayed.append(answer)
                 self._remember(col, key)
@@ -282,11 +282,9 @@ class Engine:
                 log.exception("skipped: card %d answered at %d", answer.card_id, answer.answered_at_ms)
                 result.skipped += 1
             except DBError:
-                # Skip only for a damaged card, or another one of its note, which Anki
-                # may bury. After a full disk, for example, the reader has to keep its
-                # answers.
-                of_note = "select id from cards where nid = (select nid from cards where id = ?)"
-                if not any(self._is_damaged(col, i) for i in _db(col).list(of_note, answer.card_id)):
+                # Skip only for a damaged card. After a full disk, for example, the
+                # reader has to keep its answers.
+                if not self._is_damaged(col, answer.card_id):
                     raise
                 log.exception("skipped: card %d is damaged; use Check Database in Anki", answer.card_id)
                 result.skipped += 1
@@ -405,6 +403,24 @@ class Engine:
         )
         return bool(newer)
 
+    def _answer_beside_damaged(self, col: Collection, answer: Answer) -> None:
+        """Anki may bury the other cards of the note, and fails if one is damaged."""
+        try:
+            self._answer(col, answer)
+        except DBError:
+            siblings = _db(col).list(
+                "select id from cards where nid = (select nid from cards where id = ?)", answer.card_id
+            )
+            damaged = _id_list([i for i in siblings if self._is_damaged(col, i)])
+            if damaged == "()" or self._is_damaged(col, answer.card_id):
+                raise
+            # Hide them from Anki meanwhile.
+            _db(col).execute(f"update cards set nid = -nid where id in {damaged}")
+            try:
+                self._answer(col, answer)
+            finally:
+                _db(col).execute(f"update cards set nid = -nid where id in {damaged}")
+
     def _answer(self, col: Collection, answer: Answer) -> None:
         answered_at_ms = self._free_review_id(col, answer)
         with self._clock.at(answered_at_ms / 1000):
@@ -442,7 +458,9 @@ class Engine:
         card = col.get_card(CardId(answer.card_id))
         note_id = card.nid
         whole_note = kind in (RECORD_BURY_NOTE, RECORD_SUSPEND_NOTE)
-        cards = list(col.card_ids_of_note(note_id)) if whole_note else [card.id]
+        cards = [card.id]
+        if whole_note:
+            cards = [i for i in col.card_ids_of_note(note_id) if not self._is_damaged(col, i)]
         # Dated to when it was done, so that a later change on a device that has not
         # synced yet wins.
         with self._clock.at(at_ms / 1000):
