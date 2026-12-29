@@ -6,6 +6,7 @@ import time
 
 import pytest
 from anki.collection import Collection
+from anki.errors import InvalidInput
 from anki.sync_pb2 import SyncCollectionResponse
 from conftest import PASSWORD, USER
 
@@ -793,6 +794,49 @@ def test_a_card_without_a_deck_does_not_block_the_others(desktop, make_engine, s
     assert len(desktop.history(card)) == 1
     if suspended:
         assert len(desktop.history(lost)) == 1
+
+
+def test_a_broken_deck_does_not_lose_answers_in_others(desktop, make_engine, monkeypatch):
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    queue = type(desktop.col.sched).get_queued_cards
+
+    def fail(*args, **kwargs):
+        raise InvalidInput("made up", None, None, None)
+
+    monkeypatch.setattr(type(desktop.col.sched), "get_queued_cards", fail)
+    assert make_engine().replay_answers([answer(card, 3, time.time() - 60)])["replayed"] == 1
+    monkeypatch.setattr(type(desktop.col.sched), "get_queued_cards", queue)
+    desktop.sync()
+    assert len(desktop.history(card)) == 1
+
+
+def test_an_answer_that_failed_can_be_sent_again(desktop, make_engine, monkeypatch):
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    given = [answer(card, 3, time.time() - 60)]
+
+    def fail(*args):
+        raise InvalidInput("made up", None, None, None)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Engine, "_answer", fail)
+        assert make_engine().replay_answers(given)["skipped"] == 1
+    assert make_engine().replay_answers(given)["replayed"] == 1
+
+
+def test_a_deck_without_its_parent(desktop, make_engine):
+    card = desktop.add("a", deck="Memory::Gone::Child", days_ago=3)
+    desktop.col.db.execute("delete from decks where id = ?", desktop.col.decks.id("Memory::Gone"))
+    desktop.sync(upload=True)
+    assert make_engine().replay_answers([answer(card, 3, just_now(desktop))])["replayed"] == 1
+
+
+def test_a_card_without_a_note_is_left_out(desktop, make_engine):
+    lost, card = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
+    desktop.col.db.execute("delete from notes where id = (select nid from cards where id = ?)", lost)
+    desktop.sync(upload=True)
+    assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [card]
 
 
 def test_actions_are_done_again_on_a_replaced_collection(desktop, make_engine):

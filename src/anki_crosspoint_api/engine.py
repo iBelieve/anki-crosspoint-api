@@ -183,7 +183,7 @@ class Engine:
         result = ReplayResult()
         now = time.time()
         today = col._backend.sched_timing_today().next_day_at - SECONDS_PER_DAY
-        pending, keys = [], []
+        pending: dict[Answer, str] = {}
         done = self._done_records(col)
         newest: dict[int, int] = {}
         for given in answers:
@@ -205,16 +205,13 @@ class Engine:
             elif answer.rating in (RECORD_BURY_CARD, RECORD_BURY_NOTE) and answered_at_ms / 1000 < today:
                 result.outdated += 1  # burying ends with the day it was done on
             else:
-                pending.append(answer)
-                keys.append(_record_key(given))
+                pending[answer] = _record_key(given)
                 newest[note_id] = answered_at_ms
         if pending:
-            self._replay_on_a_copy(col, sorted(pending, key=lambda a: a.answered_at_ms), keys, result)
+            self._replay_on_a_copy(col, pending, result)
         return result
 
-    def _replay_on_a_copy(
-        self, col: Collection, pending: Sequence[Answer], keys: Sequence[str], result: ReplayResult
-    ) -> None:
+    def _replay_on_a_copy(self, col: Collection, pending: dict[Answer, str], result: ReplayResult) -> None:
         backups = self._data_dir / "backups"
         backups.mkdir(exist_ok=True)
         col.create_backup(backup_folder=str(backups), force=True, wait_for_completion=True)
@@ -225,24 +222,25 @@ class Engine:
             with self._copy() as copy:
                 with self._open(copy) as work:
                     self._replay_pending(work, pending, result)
-                    self._remember(work, keys)
                 _move_safely(copy, self._path)
         finally:
             col.reopen()
 
-    def _replay_pending(self, col: Collection, pending: Sequence[Answer], result: ReplayResult) -> None:
+    def _replay_pending(self, col: Collection, pending: dict[Answer, str], result: ReplayResult) -> None:
+        """`pending` has the key to remember each answer by."""
         today = col._backend.sched_timing_today().next_day_at - SECONDS_PER_DAY
-        earlier = [a for a in pending if a.answered_at_ms / 1000 < today]
+        in_order = sorted(pending, key=lambda a: a.answered_at_ms)
+        earlier = {a: pending[a] for a in in_order if a.answered_at_ms / 1000 < today}
         if earlier:
             with self._todays_state_kept(col):
                 self._replay_each(col, earlier, result)
         before = {deck["id"]: deck["mod"] for deck in col.decks.all()}
-        replayed = self._replay_each(col, pending[len(earlier) :], result)
+        replayed = self._replay_each(col, {a: pending[a] for a in in_order[len(earlier) :]}, result)
         # The replay dated these decks to the answers, which is right: a rename on
         # another device since then must win. But the new counts have to win over
         # the copy they were added to.
         for deck in self._decks_above(col, replayed):
-            if deck["mod"] <= before[deck["id"]]:
+            if deck["mod"] <= before.get(deck["id"], 0):  # a missing parent is created
                 # save() would ignore a deck without other changes.
                 deck["mod"], deck["usn"] = before[deck["id"]] + 1, -1
                 col.decks.update(deck, preserve_usn=True)
@@ -250,10 +248,10 @@ class Engine:
         # settings are newer. The replay dated it to the answers.
         _db(col).execute("update col set mod = ?", int(time.time() * 1000))
 
-    def _replay_each(self, col: Collection, answers: Sequence[Answer], result: ReplayResult) -> list[Answer]:
+    def _replay_each(self, col: Collection, answers: dict[Answer, str], result: ReplayResult) -> list[Answer]:
         """Returns the answers that changed a schedule."""
         replayed = []
-        for answer in answers:
+        for answer, key in answers.items():
             try:
                 with self._newer_dates_kept(col, answer.card_id):
                     if answer.rating > RECORD_SENDING:
@@ -268,6 +266,7 @@ class Engine:
                         self._answer(col, answer)
                         result.replayed += 1
                         replayed.append(answer)
+                self._remember(col, key)
             except (InvalidInput, NotFoundError):
                 # Trying again would fail again and block every later answer.
                 log.exception("skipped: card %d answered at %d", answer.card_id, answer.answered_at_ms)
@@ -382,7 +381,10 @@ class Engine:
             # Anki spreads due dates over the days only while it has a study queue. But
             # with one it would only accept the card on top, so drop it again.
             assert isinstance(col.sched, Scheduler)
-            col.sched.get_queued_cards()
+            try:
+                col.sched.get_queued_cards()
+            except (InvalidInput, NotFoundError):
+                log.exception("no study queue: something is wrong in the deck last used in Anki")
             states = col._backend.get_scheduling_states(answer.card_id)
             _db(col).execute("update cards set id = id where 0")
             col._backend.answer_card(
@@ -434,8 +436,8 @@ class Engine:
         _db(col).execute("create table if not exists crosspoint_done (record text not null unique)")
         return set(_db(col).list("select record from crosspoint_done"))
 
-    def _remember(self, col: Collection, keys: Sequence[str]) -> None:
-        _db(col).executemany("insert or ignore into crosspoint_done values (?)", [(key,) for key in keys])
+    def _remember(self, col: Collection, key: str) -> None:
+        _db(col).execute("insert or ignore into crosspoint_done values (?)", key)
         _db(col).execute(
             "delete from crosspoint_done where rowid <= (select max(rowid) from crosspoint_done) - ?", KEPT_RECORDS
         )
@@ -495,7 +497,11 @@ class Engine:
                     if day == 0:
                         chosen += self._later_today(col, root, {card_id for card_id, _ in chosen})
                     for card_id, states in chosen:
-                        card = self._card(col, card_id, states, day, day_start, deck_index, notes)
+                        try:
+                            card = self._card(col, card_id, states, day, day_start, deck_index, notes)
+                        except NotFoundError:
+                            log.exception("left out: card %d has no note", card_id)
+                            continue
                         if text_fits(card):
                             cards.append(card)
                         else:
