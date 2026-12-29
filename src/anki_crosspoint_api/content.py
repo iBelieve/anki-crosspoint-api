@@ -67,14 +67,18 @@ class _Cleaner(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.lines: list[list[tuple[str, tuple[str, ...]]]] = [[]]
         self._open: list[str] = []
-        self._hidden: str | None = None  # the outermost hidden element
-        self._hidden_depth = 0
+        self._hidden: list[str] = []  # the hidden element and the open ones in it
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._hidden and self._closes_hidden(tag):
+            self._hidden = []
         if self._hidden:
-            self._hidden_depth += tag == self._hidden
+            if tag not in _NEVER_CLOSED:
+                self._hidden.append(tag)
         elif tag not in _NEVER_CLOSED and _is_hidden(tag, dict(attrs)):
-            self._hidden, self._hidden_depth = tag, 1
+            self._hidden = [tag]
+        elif tag in ("td", "th"):
+            self.handle_data(" ")
         elif tag == "br":
             self.lines.append([])
         elif tag in _BLOCKS:
@@ -87,15 +91,24 @@ class _Cleaner(HTMLParser):
             self.handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag: str) -> None:
+        if tag in self._hidden:
+            del self._hidden[len(self._hidden) - 1 - self._hidden[::-1].index(tag) :]
+            return
+        if self._hidden and self._hidden[0] in ("p", "li") and tag in _BLOCKS:
+            self._hidden = []  # the end of the element around it
         if self._hidden:
-            self._hidden_depth -= tag == self._hidden
-            if not self._hidden_depth:
-                self._hidden = None
-        elif tag in _BLOCKS:
+            return
+        if tag in _BLOCKS:
             self._start_block()
         elif _TAGS.get(tag) in self._open:
             # Close the innermost one; tags in fields can overlap.
             del self._open[len(self._open) - 1 - self._open[::-1].index(_TAGS[tag])]
+
+    def _closes_hidden(self, tag: str) -> bool:
+        """HTML lets <p> and <li> end without a closing tag."""
+        if self._hidden[0] == "p":
+            return tag in _BLOCKS
+        return self._hidden[0] == tag == "li" and not {"ul", "ol"} & set(self._hidden)
 
     def handle_data(self, data: str) -> None:
         if self._hidden:
@@ -209,9 +222,8 @@ def _fill(lines: tuple[str, ...], fields: Mapping[str, str]) -> str:
 
 def render_templates(question_html: str, answer_html: str) -> Content:
     """For note types without a layout: what Anki shows, without scripts."""
-    parts = _ANSWER_MARK.split(answer_html, maxsplit=1)
-    return Content(
-        question=to_markup(question_html),
-        answer=to_markup(parts[-1]),
-        answer_replaces_question=len(parts) == 1,
-    )
+    question = to_markup(question_html)
+    above, *below = _ANSWER_MARK.split(answer_html, maxsplit=1)
+    if below and to_markup(above) == question:
+        return Content(question=question, answer=to_markup(below[0]))
+    return Content(question=question, answer=to_markup(answer_html), answer_replaces_question=True)

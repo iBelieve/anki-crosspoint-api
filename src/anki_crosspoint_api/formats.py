@@ -24,7 +24,7 @@ FLAG_HINT_ON_REQUEST = 1
 FLAG_ANSWER_REPLACES_QUESTION = 2
 
 _HEADER = struct.Struct("<4sHHIIIIIIIIBB22x")
-_DECK = struct.Struct("<IHHHHBBH6I6I")
+_DECK = struct.Struct("<IHHHHHHBBH6I6I")
 _CARD = struct.Struct("<qIHHHHHBBIBBH4i12s12s12s12s")
 _LOG_HEADER = struct.Struct("<4sHH8x")
 _ANSWER = struct.Struct("<qqIIB3xI")
@@ -34,7 +34,7 @@ RECORD_UNDO = 0
 RECORD_SENDING = 5  # written before an upload; only the reader needs it
 
 assert _HEADER.size == 64
-assert _DECK.size == 64
+assert _DECK.size == 68
 assert _CARD.size == 96
 assert _LOG_HEADER.size == 16
 assert _ANSWER.size == 32
@@ -50,6 +50,8 @@ class Deck:
     parent: int | None
     new_per_day: int
     reviews_per_day: int
+    new_first_day: int
+    reviews_first_day: int
     learn_steps: Sequence[int]
     relearn_steps: Sequence[int]
 
@@ -136,6 +138,8 @@ def write_card_file(content: CardFile) -> bytes:
             NO_DECK if deck.parent is None else deck.parent,
             _u16(deck.new_per_day),
             _u16(deck.reviews_per_day),
+            _u16(deck.new_first_day),
+            _u16(deck.reviews_first_day),
             min(len(deck.learn_steps), MAX_STEPS),
             min(len(deck.relearn_steps), MAX_STEPS),
             0,

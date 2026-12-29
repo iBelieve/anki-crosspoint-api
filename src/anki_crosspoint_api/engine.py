@@ -11,7 +11,7 @@ import shutil
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from anki.collection import Collection
@@ -158,10 +158,16 @@ class Engine:
         result = ReplayResult()
         now = time.time()
         pending = []
-        for answer in sorted(answers, key=lambda a: a.answered_at_ms):
-            age = now - answer.answered_at_ms / 1000
+        newest: dict[int, int] = {}
+        for given in answers:
+            # The log is in the order of the answers. If the reader's clock was set
+            # back between two on one card, the second still counts as the later one.
+            answered_at_ms = max(given.answered_at_ms, newest.get(given.card_id, 0) + 1)
+            answer = replace(given, answered_at_ms=answered_at_ms)
+            age = now - answered_at_ms / 1000
             if self._is_recorded(col, answer):
                 result.already_recorded += 1
+                newest[answer.card_id] = answered_at_ms
             elif not -MAX_FUTURE_SECS <= age <= MAX_AGE_SECS:
                 log.warning("skipped: card %d answered at %d", answer.card_id, answer.answered_at_ms)
                 result.skipped += 1
@@ -170,8 +176,10 @@ class Engine:
                 result.skipped += 1
             else:
                 pending.append(answer)
+                newest[answer.card_id] = answered_at_ms
         if not pending:
             return result
+        pending.sort(key=lambda a: a.answered_at_ms)
 
         backups = self._data_dir / "backups"
         backups.mkdir(exist_ok=True)
@@ -194,13 +202,16 @@ class Engine:
         if earlier:
             with self._todays_state_kept(col):
                 self._replay_each(col, earlier, result)
+        before = {deck["id"]: deck["mod"] for deck in col.decks.all()}
         replayed = self._replay_each(col, pending[len(earlier) :], result)
-        # The replay dated these decks back. Their daily counts are current, though,
-        # and must win over an older copy on another device.
+        # The replay dated these decks to the answers, which is right: a rename on
+        # another device since then must win. But the new counts have to win over
+        # the copy they were added to.
         for deck in self._decks_above(col, replayed):
-            # save() would ignore a deck without other changes.
-            deck["mod"], deck["usn"] = int(time.time()), -1
-            col.decks.update(deck, preserve_usn=True)
+            if deck["mod"] <= before[deck["id"]]:
+                # save() would ignore a deck without other changes.
+                deck["mod"], deck["usn"] = before[deck["id"]] + 1, -1
+                col.decks.update(deck, preserve_usn=True)
 
     def _replay_each(self, col: Collection, answers: Sequence[Answer], result: ReplayResult) -> list[Answer]:
         """Returns the answers that changed a schedule."""
@@ -294,7 +305,12 @@ class Engine:
             home = _db(col).scalar("select odid from cards where id = ?", answer.card_id)
             if home:
                 col.set_deck([CardId(answer.card_id)], home)
+            # Anki spreads due dates over the days only while it has a study queue. But
+            # with one it would only accept the card on top, so drop it again.
+            assert isinstance(col.sched, Scheduler)
+            col.sched.get_queued_cards()
             states = col._backend.get_scheduling_states(answer.card_id)
+            _db(col).execute("update cards set id = id where 0")
             col._backend.answer_card(
                 CardAnswer(
                     card_id=answer.card_id,
@@ -341,13 +357,17 @@ class Engine:
             if deck["dyn"]:
                 col.sched.empty_filtered_deck(DeckId(deck["id"]))
         first_day_start = col._backend.sched_timing_today().next_day_at - SECONDS_PER_DAY
-        roots = [self._deck_id(col, name) for name in self._config.decks]
+        listed = [self._deck_id(col, name) for name in self._config.decks]
+        # A deck under another listed one is already part of it.
+        roots = [i for i in dict.fromkeys(listed) if not any(p["id"] in listed for p in col.decks.parents(i))]
         decks, deck_index = self._deck_table(col, roots)
 
         cards: list[Card] = []
         for day in range(self._config.days):
             noon = first_day_start + day * SECONDS_PER_DAY + SECONDS_PER_DAY // 2
             with self._clock.at(now if day == 0 else noon):
+                # Brings back what was buried until this day.
+                col._backend.sched_timing_today()
                 for root in roots:
                     chosen = self._queue(col, root)
                     if day == 0:
@@ -465,13 +485,13 @@ class Engine:
         limits = current.limits
         new = limits.new if limits.HasField("new") else config.new_per_day
         reviews = limits.review if limits.HasField("review") else config.reviews_per_day
-        # A higher "today only" limit has to reach the reader. A lower one has
-        # already done its work when today's cards were chosen.
         return Deck(
             name=name.rsplit("::", 1)[-1],
             parent=parent,
-            new_per_day=max(new, limits.new_today if limits.new_today_active else 0),
-            reviews_per_day=max(reviews, limits.review_today if limits.review_today_active else 0),
+            new_per_day=new,
+            reviews_per_day=reviews,
+            new_first_day=limits.new_today if limits.new_today_active else new,
+            reviews_first_day=limits.review_today if limits.review_today_active else reviews,
             learn_steps=[round(minutes * 60) for minutes in config.learn_steps],
             relearn_steps=[round(minutes * 60) for minutes in config.relearn_steps],
         )

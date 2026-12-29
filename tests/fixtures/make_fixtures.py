@@ -13,8 +13,8 @@ CARDS = f.CardFile(
     day_count=7,
     learn_ahead_secs=1200,
     decks=[
-        f.Deck("Memory", None, 20, 200, [60, 600], [600]),
-        f.Deck("Verses", 0, 2, 100, [60, 600], [600]),
+        f.Deck("Memory", None, 20, 200, 20, 200, [60, 600], [600]),
+        f.Deck("Verses", 0, 2, 100, 5, 150, [60, 600], [600]),
     ],
     cards=[
         f.Card(

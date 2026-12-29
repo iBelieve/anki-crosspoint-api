@@ -35,7 +35,9 @@ class Desktop:
 
     def answer(self, card_id, rating, at):
         with self.clock.at(at):
+            self.col.sched.get_queued_cards()
             states = self.col._backend.get_scheduling_states(card_id)
+            self.col.db.execute("update cards set id = id where 0")  # drops the queue
             card = self.col.get_card(card_id)
             card.start_timer()
             answer = self.col.sched.build_answer(card=card, states=states, rating=rating - 1)
@@ -101,13 +103,13 @@ def answer(card_id, rating, at):
 
 def read_cards(data):
     deck_count, card_count = struct.unpack_from("<HI", data, 6)
-    cards_at = 64 + 64 * deck_count
+    cards_at = 64 + 68 * deck_count
     text_at = cards_at + 96 * card_count
     text = lambda offset, length: data[text_at + offset : text_at + offset + length].decode()  # noqa: E731
     decks = []
     for i in range(deck_count):
-        name_at, name_len, parent, new, reviews = struct.unpack_from("<IHHHH", data, 64 + 64 * i)
-        decks.append((text(name_at, name_len), parent, new, reviews))
+        name_at, name_len, parent, *limits = struct.unpack_from("<IHHHHHH", data, 64 + 68 * i)
+        decks.append((text(name_at, name_len), parent, *limits))
     cards = []
     for i in range(card_count):
         v = CARD.unpack_from(data, cards_at + 96 * i)
@@ -133,7 +135,7 @@ def test_late_answers_match_the_same_answers_given_in_anki(desktop, make_engine,
     given += [(card, 3, now - 2 * DAY + 1000 + i * 10) for i, card in enumerate(cards)]
     given += [(card, 1 + i % 4, now - DAY + i * 10) for i, card in enumerate(cards)]
 
-    result = make_engine().replay_answers([answer(*g) for g in reversed(given)])
+    result = make_engine().replay_answers([answer(*g) for g in given])
     assert result == {"replayed": len(given), "already_recorded": 0, "history_only": 0, "skipped": 0}
 
     # The same answers, given on time in Anki on a copy without the reader.
@@ -328,6 +330,78 @@ def test_an_interrupted_replay_changes_nothing(desktop, make_engine, tmp_path, m
     assert not (tmp_path / "data" / "scratch").exists()
 
 
+def test_a_change_made_after_the_answer_survives(desktop, make_engine):
+    card = desktop.add("n", days_ago=3)
+    desktop.sync(upload=True)
+    now = max(time.time() - 60, day_start(desktop) + 1)
+    verses = desktop.col.decks.id("Memory::Verses")
+    with desktop.clock.at(now + 30):
+        desktop.col.decks.rename(verses, "Memory::Renamed")
+    make_engine().replay_answers([answer(card, 4, now)])
+    desktop.sync()
+    assert desktop.col.decks.name(verses) == "Memory::Renamed"
+
+
+def test_answers_keep_their_order_when_the_clock_was_set_back(desktop, make_engine):
+    card = desktop.add("n", days_ago=3)
+    desktop.sync(upload=True)
+    now = time.time()
+    answers = [answer(card, 1, now - 60), answer(card, 3, now - 180)]
+    assert make_engine().replay_answers(answers)["replayed"] == 2
+    assert make_engine().replay_answers(answers)["already_recorded"] == 2
+    desktop.sync()
+    assert [entry[1] for entry in desktop.history(card)] == [1, 3]
+
+
+def test_due_dates_are_spread_as_the_buttons_said(desktop, make_engine):
+    ids = [desktop.add(f"r{i}", days_ago=99) for i in range(120)]
+    today = desktop.col.sched.today
+    for i, card in enumerate(ids):
+        # Half are due today. The rest is the load that Anki spreads new due dates around.
+        desktop.col.db.execute(
+            "update cards set type = 2, queue = 2, ivl = 30, factor = 2500, reps = 5, due = ?, data = ? where id = ?",
+            today if i < 60 else today + 25 + i % 20, '{"s":30.0,"d":5.0}', card,
+        )  # fmt: skip
+    config = desktop.col.decks.config_dict_for_deck_id(desktop.col.decks.id("Memory::Verses"))
+    config["easyDaysPercentages"] = [1.0] * 6 + [0.0]
+    desktop.col.decks.update_config(config)
+    desktop.sync(upload=True)
+
+    at = max(time.time() - 60, day_start(desktop) + 1)
+    first = read_cards(make_engine(days=1).build_cards())[1][0]
+    others = [card for card in ids[:60] if card != first["id"]]
+    late = [answer(card, 3, at + i / 10) for i, card in enumerate([first["id"], *others])]
+    make_engine().replay_answers(late)
+    desktop.sync()
+    assert desktop.schedule(first["id"])[3] == first["next"][2]
+    noon = day_start(desktop) + DAY / 3
+    weekdays = {time.localtime(noon + desktop.schedule(card)[3] * DAY).tm_wday for card in ids[:60]}
+    assert len(weekdays) > 1
+    assert 6 not in weekdays
+
+
+def test_buried_cards_come_back_tomorrow(desktop, make_engine):
+    cards = [desktop.add(f"n{i}", days_ago=3) for i in range(4)]
+    set_limits(desktop, 1)
+    desktop.sync(upload=True)
+    desktop.col._backend.sched_timing_today()  # does the unburying due today
+    desktop.col.sched.bury_cards([cards[0]])
+    desktop.sync()
+    _, chosen = read_cards(make_engine(days=4).build_cards())
+    assert sorted(c["id"] for c in chosen) == cards
+    assert next(c for c in chosen if c["id"] == cards[0])["day"] > 0
+
+
+def test_a_deck_listed_with_its_parent_counts_once(desktop, make_engine):
+    for i in range(8):
+        desktop.add(f"n{i}", days_ago=3)
+    set_limits(desktop, 2)
+    desktop.sync(upload=True)
+    decks, cards = read_cards(make_engine(decks=("Memory::Verses", "Memory"), days=1).build_cards())
+    assert [deck[:2] for deck in decks] == [("Memory", 0xFFFF), ("Verses", 0)]
+    assert len(cards) == 2
+
+
 def test_todays_answers_count_on_other_devices(desktop, make_engine):
     cards = [desktop.add(f"n{i}", days_ago=3) for i in range(8)]
     set_limits(desktop, 5)
@@ -448,7 +522,7 @@ def test_a_higher_limit_for_today_reaches_the_reader(desktop, make_engine):
     desktop.sync(upload=True)
     decks, cards = read_cards(make_engine().build_cards())
     assert sum(c["day"] == 0 for c in cards) == 8
-    assert decks[1][2] == 8
+    assert decks[1][2:] == (2, 200, 8, 200)
 
 
 def test_card_file_holds_the_coming_days_within_the_limits(desktop, make_engine):
@@ -462,7 +536,7 @@ def test_card_file_holds_the_coming_days_within_the_limits(desktop, make_engine)
     desktop.sync(upload=True)
 
     decks, cards = read_cards(make_engine().build_cards())
-    assert decks == [("Memory", 0xFFFF, 2, 3), ("Verses", 0, 2, 3)]
+    assert decks == [("Memory", 0xFFFF, 2, 3, 2, 3), ("Verses", 0, 2, 3, 2, 3)]
     per_day = [[c["id"] for c in cards if c["day"] == day] for day in range(7)]
     assert len({c for day in per_day for c in day}) == len(cards)
     assert {c["id"] for c in cards} == set(due + new)
@@ -529,7 +603,7 @@ def test_content_comes_from_the_layout_or_the_template(desktop, make_engine):
     ("note_type", "fields", "expected"),
     [
         ("Basic (type in the answer)", ("Capital of France", "Paris"), ("Capital of France", "Paris")),
-        ("typed cloze", ("Paris is in {{c1::France}}", ""), ("Paris is in [...]", "France")),
+        ("typed cloze", ("Paris is in {{c1::France}}", ""), ("Paris is in [...]", "Paris is in France<br/>France")),
     ],
 )
 def test_typed_answers_are_shown(desktop, make_engine, note_type, fields, expected):

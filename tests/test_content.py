@@ -31,6 +31,10 @@ BASIC = HintRule(full_until=14, start_until=21, button_until=35)
         ("", ""),
         ("&nbsp;<br>", ""),
         ('a <a class=hint href="#">Show</a><div class=hint style="display: none">x<div>y</div>z<br></div>b', "a b"),
+        ('<p style="display:none">x<p>y</p>z', "y<br/>z"),
+        ('<ul><li style="display:none">x<ul><li>y</li></ul><li>z</ul>', "z"),
+        ('<div><p style="display:none">x</div>y', "y"),
+        ("<table><tr><td>a</td><td>b c</td></tr><tr><th>d<th>e</table>", "a b c<br/>d e"),
         ('a<br style="display:none">b<img style="display:none">c', "a<br/>bc"),
     ],
 )
@@ -47,6 +51,7 @@ def test_markup(html, expected):
         ("one<br>&nbsp;&nbsp;two three", "o\n\u00a0\u00a0tt"),
         ("[He] is good\u2014always; well-known", "Hig\u2014a; w"),
         ("a &amp; b", "a & b"),
+        ("<td>Genesis</td><td>fifty</td>", "Gf"),
         ("<sup>16</sup>For God so loved", "FGsl"),
         ("<sup>16</sup>&nbsp;For God", "FG"),
         ("God so loved <sup>17</sup>the world", "Gsltw"),
@@ -84,5 +89,7 @@ def test_layout_drops_lines_without_content():
 def test_templates_split_at_the_answer_mark():
     content = render_templates("<style>x</style>Q", "Q<hr id=answer>A")
     assert (content.question, content.answer, content.answer_replaces_question) == ("Q", "A", False)
+    content = render_templates("Q", "Q [reading]<hr id=answer>A")
+    assert (content.answer, content.answer_replaces_question) == ("Q [reading]<br/>A", True)
     content = render_templates("Q", "Both")
     assert (content.answer, content.answer_replaces_question) == ("Both", True)

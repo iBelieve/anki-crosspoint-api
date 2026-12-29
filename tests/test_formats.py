@@ -8,7 +8,7 @@ from fixtures.make_fixtures import ANSWERS, CARDS, SET_ID
 from anki_crosspoint_api import formats as f
 
 FIXTURES = Path(__file__).parent / "fixtures"
-DECK = f.Deck("D", None, 1, 1, [], [])
+DECK = f.Deck("D", None, 1, 1, 1, 1, [], [])
 
 
 def card(**changes):
@@ -39,18 +39,18 @@ def test_checksum_covers_the_whole_file():
 
 def test_hint_shown_is_counted_in_bytes():
     data = f.write_card_file(card_file([DECK], [card(hint="“Fé g", hint_shown_chars=3)]))
-    assert struct.unpack_from("<H", data, 64 + 64 + 18)[0] == len("“Fé".encode())
+    assert struct.unpack_from("<H", data, 64 + 68 + 18)[0] == len("“Fé".encode())
 
 
 def test_labels_keep_a_terminating_zero_and_whole_characters():
     data = f.write_card_file(card_file([DECK], [card(labels=["1234567890123", "123456789é€", "", "x"])]))
-    assert struct.unpack_from("<12s12s", data, 64 + 64 + 48) == (b"12345678901\0", "123456789é".encode() + b"\0")
+    assert struct.unpack_from("<12s12s", data, 64 + 68 + 48) == (b"12345678901\0", "123456789é".encode() + b"\0")
 
 
 @pytest.mark.parametrize(
     "content",
     [
-        card_file([f.Deck("A", 0, 1, 1, [], [])]),
+        card_file([f.Deck("A", 0, 1, 1, 1, 1, [], [])]),
         card_file([DECK], [card(deck=1)]),
         card_file([DECK], [card(answer="x" * 16385)]),
         card_file([DECK] * 65),
