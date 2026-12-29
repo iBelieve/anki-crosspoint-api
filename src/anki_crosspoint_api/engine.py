@@ -86,7 +86,7 @@ class ReplayResult:
     replayed: int = 0
     already_recorded: int = 0  # by an earlier upload of the same log
     history_only: int = 0  # reviewed again in Anki since, or suspended
-    outdated: int = 0  # actions on a card or note that Anki changed since
+    outdated: int = 0  # buried on an earlier day, or reviewed in Anki since
     actions: int = 0  # buried, suspended, flagged or marked on the reader
     skipped: int = 0  # the card is gone, or the time cannot be right
     not_tried: list[Answer] = field(default_factory=list, repr=False)  # the skipped ones that may work later
@@ -172,7 +172,8 @@ class Engine:
             raise EngineError("the sync server has no collection; sync Anki with it first")
         if required not in _SYNCED:
             log.info("downloading the whole collection")
-            # It may lack what was done here before, and the reader may send that again.
+            # It may lack what was done here before. If the reader sends that again,
+            # doing it twice is better than losing it.
             self._forget_actions()
             # This drops local changes, but only answers the reader still has.
             col.close_for_full_sync()
@@ -203,6 +204,9 @@ class Engine:
             if self._is_recorded(col, answer) or _action_key(given) in done:
                 result.already_recorded += 1
                 newest[note_id] = answered_at_ms
+            elif self._is_recorded(col, given):
+                # The record before it was skipped then, and did not move this one.
+                result.already_recorded += 1
             elif not -MAX_FUTURE_SECS <= age <= MAX_AGE_SECS:
                 log.warning("skipped: card %d answered at %d", answer.card_id, answer.answered_at_ms)
                 result.skipped += 1
@@ -305,7 +309,7 @@ class Engine:
             if _db(col).scalar("select 1 from revlog where cid = ? and usn = -1", card_id):
                 queue, mod, usn = col.get_card(card_id).queue, changed_at, -1  # answered as well
             elif _db(col).scalar("select flags from cards where id = ?", card_id) != flags:
-                mod, usn = changed_at, -1  # flagged as well
+                usn = -1  # flagged as well, which Anki does not date
             _db(col).execute("update cards set queue = ?, mod = ?, usn = ? where id = ?", queue, mod, usn, card_id)
 
     def _buried(self, col: Collection) -> list[CardId]:
@@ -384,39 +388,32 @@ class Engine:
             )
 
     def _act(self, col: Collection, answer: Answer) -> bool:
-        """Does what Anki's own command of that name does. False if that is outdated."""
-        kind, at = answer.rating, answer.answered_at_ms / 1000
+        """Does what Anki's own command of that name does. False if that is outdated.
+
+        A change made in Anki meanwhile does not count against it: whoever made it
+        could not know about the action yet."""
+        kind, at_ms = answer.rating, answer.answered_at_ms
         card = col.get_card(CardId(answer.card_id))
-        note = card.note()
-        if kind in (RECORD_BURY_NOTE, RECORD_SUSPEND_NOTE):
-            cards = [col.get_card(card_id) for card_id in note.card_ids()]
-        else:
-            cards = [card]
-        unchanged = [c.id for c in cards if c.mod <= at]
+        note_id = card.nid
+        whole_note = kind in (RECORD_BURY_NOTE, RECORD_SUSPEND_NOTE)
+        cards = list(col.card_ids_of_note(note_id)) if whole_note else [card.id]
         # Dated to when it was done, so that a later change on a device that has not
         # synced yet wins.
-        with self._clock.at(at):
+        with self._clock.at(at_ms / 1000):
             if kind in (RECORD_BURY_CARD, RECORD_BURY_NOTE):
-                if not unchanged:
+                # Somebody already studies the others again.
+                cards = [card_id for card_id in cards if not self._reviewed_since(col, card_id, at_ms)]
+                if not cards:
                     return False
-                col.sched.bury_cards(unchanged)
+                col.sched.bury_cards(cards)
             elif kind in (RECORD_SUSPEND_CARD, RECORD_SUSPEND_NOTE):
-                # Reviewing a sibling in Anki buries a card and dates it, but nobody
-                # changed the card itself.
-                buried = [c.id for c in cards if c.mod > at and c.queue == QUEUE_TYPE_SIBLING_BURIED]
-                to_suspend = unchanged + [i for i in buried if not self._reviewed_since(col, i, answer.answered_at_ms)]
-                if not to_suspend:
-                    return False
-                col.sched.suspend_cards(to_suspend)
+                col.sched.suspend_cards(cards)
             elif kind in (RECORD_FLAG_CARD, RECORD_UNFLAG_CARD):
-                # Anki does not date flags, so a newer one cannot be noticed.
-                col.set_user_flag_for_cards(RED_FLAG if kind == RECORD_FLAG_CARD else 0, [card.id])
-            elif note.mod > at:
-                return False
+                col.set_user_flag_for_cards(RED_FLAG if kind == RECORD_FLAG_CARD else 0, cards)
             elif kind == RECORD_MARK_NOTE:
-                col.tags.bulk_add([note.id], MARKED_TAG)
+                col.tags.bulk_add([note_id], MARKED_TAG)
             elif kind == RECORD_UNMARK_NOTE:
-                col.tags.bulk_remove([note.id], MARKED_TAG)
+                col.tags.bulk_remove([note_id], MARKED_TAG)
         return True
 
     # Unlike an answer, an action leaves no trace in Anki's history. Without a list,
@@ -424,7 +421,13 @@ class Engine:
 
     def _done_actions(self) -> list[str]:
         path = self._data_dir / "actions.json"
-        return json.loads(path.read_text()) if path.exists() else []
+        try:
+            return [str(key) for key in json.loads(path.read_text())]
+        except FileNotFoundError:
+            return []
+        except ValueError:
+            log.warning("%s is damaged; starting a new one", path)  # must not block every sync
+            return []
 
     def _remember_actions(self, answers: Sequence[Answer]) -> None:
         keys = [_action_key(answer) for answer in answers if answer.rating > RECORD_SENDING]
@@ -432,7 +435,10 @@ class Engine:
             return
         done = list(dict.fromkeys([*self._done_actions(), *keys]))[-KEPT_ACTIONS:]
         new = self._data_dir / "actions.json.new"
-        new.write_text(json.dumps(done))
+        with new.open("w") as file:
+            file.write(json.dumps(done))
+            file.flush()
+            os.fsync(file.fileno())  # a power cut must not leave it empty
         new.replace(self._data_dir / "actions.json")
 
     def _forget_actions(self) -> None:

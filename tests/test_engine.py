@@ -501,7 +501,7 @@ def test_sending_an_action_again_does_not_undo_a_later_change(desktop, make_engi
     assert desktop.col.get_card(card).user_flag() == 3
 
 
-def test_actions_older_than_a_change_in_anki_are_dropped(desktop, make_engine):
+def test_a_change_in_anki_only_stops_burying(desktop, make_engine):
     card = desktop.add("a", days_ago=3)
     desktop.sync(upload=True)
     at = just_now(desktop)
@@ -510,12 +510,17 @@ def test_actions_older_than_a_change_in_anki_are_dropped(desktop, make_engine):
     note["Back"] = "changed"
     desktop.col.update_note(note)
     desktop.sync()
-    kinds = [f.RECORD_BURY_CARD, f.RECORD_SUSPEND_NOTE, f.RECORD_MARK_NOTE]
-    result = make_engine().replay_answers([answer(card, kind, at + i) for i, kind in enumerate(kinds)])
-    assert (result["outdated"], result["actions"]) == (3, 0)
-    desktop.sync()
-    assert desktop.schedule(card)[1] == 1
-    assert not desktop.col.get_card(card).note().has_tag("marked")
+
+    def send(*kinds):
+        result = make_engine().replay_answers([answer(card, kind, at + i) for i, kind in enumerate(kinds)])
+        desktop.sync()
+        return result["outdated"], result["actions"], desktop.schedule(card)[1]
+
+    assert send(f.RECORD_BURY_CARD) == (1, 0, 1)
+    assert send(f.RECORD_SUSPEND_NOTE, f.RECORD_MARK_NOTE) == (0, 2, -1)
+    note = desktop.col.get_card(card).note()
+    assert note.has_tag("marked")
+    assert note["Back"] == "changed"
 
 
 def test_late_records_leave_the_dates_of_other_cards_alone(desktop, make_engine):
@@ -620,6 +625,53 @@ def test_a_suspended_card_that_anki_buried_since_is_suspended(desktop, make_engi
     assert make_engine().replay_answers([answer(pair[1], f.RECORD_SUSPEND_CARD, at)])["actions"] == 1
     desktop.sync()
     assert desktop.schedule(pair[1])[1] == -1
+
+
+def test_a_card_buried_yesterday_after_it_was_suspended(desktop, make_engine):
+    pair = add_pair(desktop)
+    bury_siblings(desktop)
+    desktop.sync(upload=True)
+    yesterday = time.time() - DAY
+    desktop.answer(pair[0], 3, yesterday + 10)
+    # As Anki does when the next day starts; the card keeps the date.
+    desktop.col.db.execute("update cards set queue = 0, usn = -1 where id = ?", pair[1])
+    desktop.sync()
+    assert make_engine().replay_answers([answer(pair[1], f.RECORD_SUSPEND_CARD, yesterday)])["actions"] == 1
+    desktop.sync()
+    assert desktop.schedule(pair[1])[1] == -1
+
+
+def test_a_late_flag_does_not_undo_a_review_elsewhere(desktop, make_engine):
+    pair = add_pair(desktop)
+    bury_siblings(desktop)
+    desktop.sync(upload=True)
+    yesterday = time.time() - DAY
+    desktop.answer(pair[1], 4, yesterday - 60)  # not synced yet
+    make_engine().replay_answers([answer(pair[0], 3, yesterday), answer(pair[1], f.RECORD_FLAG_CARD, yesterday + 10)])
+    before = desktop.schedule(pair[1])
+    desktop.sync()
+    assert desktop.schedule(pair[1])[2:7] == before[2:7]
+
+
+def test_an_answer_is_recorded_once_when_the_record_before_it_was_skipped(desktop, make_engine, clock):
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    now = time.time()
+    given = [answer(card, 1, now + 700), answer(card, 3, now)]
+    result = make_engine().replay_answers(given)
+    assert (result["skipped"], result["replayed"]) == (1, 1)
+    with clock.at(now + 300):
+        assert make_engine().replay_answers(given)["already_recorded"] == 1
+    desktop.sync()
+    assert sorted(entry[1] for entry in desktop.history(card)) == [1, 3]
+
+
+def test_a_damaged_list_of_actions_does_not_stop_syncing(desktop, make_engine, tmp_path):
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    make_engine().build_cards()
+    (tmp_path / "data/actions.json").write_text("")
+    assert make_engine().replay_answers([answer(card, f.RECORD_FLAG_CARD, time.time())])["actions"] == 1
 
 
 def test_actions_are_done_again_on_a_replaced_collection(desktop, make_engine):

@@ -20,8 +20,8 @@ described in crosspoint-reader's
 - If Anki has a later review of a card, or the card is suspended, the reader's
   answer is added to its history and the schedule stays as it is.
 - Burying, suspending, flagging (in red) and marking on the reader do the same in
-  Anki, unless the card or note was changed in Anki after that. Burying ends
-  with the day it was done on, as in Anki.
+  Anki, once each. Burying ends with the day it was done on, as in Anki, and is
+  dropped if the card was reviewed in Anki after it.
 - Answers for deleted cards, dated in the future or over a year old are skipped
   and logged.
 - The service never does a full upload. If the sync server asks for one, the
@@ -80,8 +80,8 @@ dokku letsencrypt:enable flashcards
 dokku ports:report flashcards   # should list http:80:5000 and https:443:5000
 ```
 
-Only one copy may run at a time, because
-Anki locks the collection; that is why zero-downtime deploys are turned off.
+Only one copy may run at a time, because Anki locks the collection; that is why
+zero-downtime deploys are turned off.
 
 ## Development
 
