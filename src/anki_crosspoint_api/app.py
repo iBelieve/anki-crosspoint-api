@@ -115,9 +115,14 @@ def create_app(data_dir: Path, config_path: Path, shim: Path, token: str) -> Fla
 
 def _keep(folder: Path, data: bytes) -> Path:
     folder.mkdir(exist_ok=True)
+    logs = sorted(folder.glob("*.log"))
     path = folder / f"{time.time_ns()}.log"
     path.write_bytes(data)
-    for old in sorted(folder.glob("*.log"))[:-KEPT_LOGS]:
+    # The reader sends its log until it gets through, a bit longer each time. Don't
+    # let that push out the older ones.
+    if logs and data.startswith(logs[-1].read_bytes()):
+        logs.pop().unlink()
+    for old in [*logs, path][:-KEPT_LOGS]:
         old.unlink(missing_ok=True)
     return path
 

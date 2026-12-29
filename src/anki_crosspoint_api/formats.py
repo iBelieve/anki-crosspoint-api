@@ -9,6 +9,8 @@ import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from .content import Content
+
 CARD_FILE_VERSION = 1
 ANSWER_LOG_VERSION = 1
 
@@ -109,7 +111,7 @@ def _text(value: str) -> bytes:
     return data
 
 
-def text_fits(card: Card) -> bool:
+def text_fits(card: Card | Content) -> bool:
     return all(len(text.encode()) <= MAX_TEXT_BYTES for text in (card.question, card.answer, card.hint))
 
 

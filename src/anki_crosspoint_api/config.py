@@ -57,7 +57,7 @@ class Config:
 def load_config(path: Path, env: Mapping[str, str] = os.environ) -> Config:
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
-        decks = tuple(data["decks"])
+        decks = _strings(data, "decks")
         days = int(data.get("days", 7))
         layouts = {
             (layout["note_type"], layout["template"]): _layout(layout, data.get("hints", {}))
@@ -83,12 +83,24 @@ def load_config(path: Path, env: Mapping[str, str] = os.environ) -> Config:
 
 def _layout(data: Mapping[str, Any], hints: Mapping[str, Any]) -> CardLayout:
     has_hint = "initials" in data
+    if has_hint:
+        if not isinstance(data["initials"], str):
+            raise TypeError("initials must be the name of a field")
+        if not all(isinstance(value, int) for value in hints[data["hint"]].values()):
+            raise TypeError("the days of a hint must be whole numbers")
     return CardLayout(
-        question=tuple(data["question"]),
-        answer=tuple(data["answer"]),
+        question=_strings(data, "question"),
+        answer=_strings(data, "answer"),
         initials=data.get("initials"),
         hint=HintRule(**hints[data["hint"]]) if has_hint else None,
     )
+
+
+def _strings(data: Mapping[str, Any], name: str) -> tuple[str, ...]:
+    value = data[name]
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise TypeError(f"{name} must be a list of strings")
+    return tuple(value)
 
 
 def _required(env: Mapping[str, str], name: str) -> str:

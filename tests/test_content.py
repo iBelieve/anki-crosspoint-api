@@ -1,7 +1,7 @@
 import pytest
 
 from anki_crosspoint_api.config import CardLayout, HintRule
-from anki_crosspoint_api.content import initials, render_layout, render_templates, to_markup
+from anki_crosspoint_api.content import initials, render_layout, render_templates, to_markup, to_text
 
 VERSE = HintRule(full_until=13, start_until=20, start_has_button=True)
 BASIC = HintRule(full_until=14, start_until=21, button_until=35)
@@ -93,3 +93,7 @@ def test_templates_split_at_the_answer_mark():
     assert (content.answer, content.answer_replaces_question) == ("Q [reading]<br/>A", True)
     content = render_templates("Q", "Both")
     assert (content.answer, content.answer_replaces_question) == ("Both", True)
+
+
+def test_every_small_capital_becomes_a_normal_one():
+    assert to_text("ꜰɪʀꜱᴛ ʙʟᴇꜱꜱɪɴɢ ꞯ") == "FIRST BLESSING Q"

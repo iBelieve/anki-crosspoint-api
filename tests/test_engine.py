@@ -1,12 +1,14 @@
 """The engine against the real Anki backend and sync server, with made-up cards."""
 
 import os
+import sqlite3
 import struct
 import time
+from types import SimpleNamespace
 
 import pytest
 from anki.collection import Collection
-from anki.errors import InvalidInput
+from anki.errors import DBError, InvalidInput
 from anki.sync_pb2 import SyncCollectionResponse
 from conftest import PASSWORD, USER
 
@@ -579,7 +581,8 @@ def test_custom_study_raises_the_first_days_limit(desktop, make_engine):
     desktop.sync(upload=True)
     decks, cards = read_cards(make_engine(decks=("Memory::Verses",)).build_cards())
     assert sum(c["day"] == 0 for c in cards) == 7
-    assert [deck[2:] for deck in decks] == [(2, 200, 7, 203)]
+    # The more new cards may take, the more reviews there may be in all.
+    assert [deck[2:] for deck in decks] == [(2, 200, 7, 208)]
 
 
 def test_flags_and_marks_go_both_ways(desktop, make_engine):
@@ -839,6 +842,162 @@ def test_a_card_without_a_note_is_left_out(desktop, make_engine):
     assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [card]
 
 
+@pytest.mark.parametrize("column", ["ivl = -5", "lapses = -1"])
+def test_a_damaged_card_does_not_stop_answers_to_others(desktop, make_engine, column):
+    damaged, card = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
+    desktop.col.decks.set_current(desktop.col.decks.id("Memory::Verses"))
+    desktop.col.db.execute(f"update cards set {column} where id = ?", damaged)
+    desktop.sync(upload=True)
+    now = time.time()
+    given = [answer(damaged, 3, now - 60), answer(card, 3, now - 30)]
+    result = make_engine().replay_answers(given)
+    assert (result["skipped"], result["replayed"]) == (1, 1)
+    assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [card]
+
+
+def test_a_database_error_with_a_good_card_keeps_the_answers(desktop, make_engine, monkeypatch):
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+
+    def fail(*args):
+        raise DBError("made up", None, None, None)
+
+    monkeypatch.setattr(Engine, "_answer", fail)
+    given = [answer(card, 3, time.time() - 60)]
+    with pytest.raises(DBError):
+        make_engine().replay_answers(given)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "update cards set ord = 7 where id = ?",
+        "update notes set mid = 5 where id = (select nid from cards where id = ?)",
+    ],
+)
+def test_a_card_without_a_template_is_left_out(desktop, make_engine, change):
+    lost, card = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
+    desktop.col.db.execute(change, lost)
+    desktop.sync(upload=True)
+    assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [card]
+
+
+def test_cards_that_need_pictures_are_left_out(desktop, make_engine):
+    desktop.add("<img src=a.png>")
+    desktop.add("q", back="<img src=a.png>")
+    desktop.add("area", back="[latex]$r^2$[/latex] (circle)")
+    card = desktop.add("good", back="USD [$]")
+    desktop.sync(upload=True)
+    assert {c["id"] for c in read_cards(make_engine().build_cards())[1]} == {card}
+
+
+def test_other_cards_take_the_place_of_the_left_out_ones(desktop, make_engine):
+    set_limits(desktop, 2)
+    for i in range(6):
+        desktop.add(f"<img src={i}.png>")
+    good = [desktop.add(front) for front in "abc"]
+    desktop.sync(upload=True)
+    _, cards = read_cards(make_engine().build_cards())
+    assert [(c["id"], c["day"]) for c in cards] == [(good[0], 0), (good[1], 0), (good[2], 1)]
+
+
+def test_latex_that_is_not_shown_does_not_matter(desktop, make_engine):
+    model = desktop.col.models.by_name("Basic")
+    desktop.col.models.add_field(model, desktop.col.models.new_field("Source"))
+    desktop.col.models.update_dict(model)
+    card = desktop.add("a")
+    note = desktop.col.get_card(card).note()
+    note["Source"] = "[latex]x[/latex]"
+    desktop.col.update_note(note)
+    desktop.sync(upload=True)
+    assert len(read_cards(make_engine().build_cards())[1]) == 1
+
+
+@pytest.mark.parametrize("kind", [3, f.RECORD_BURY_NOTE, f.RECORD_SUSPEND_NOTE])
+def test_a_damaged_sibling_does_not_matter(desktop, make_engine, kind):
+    bury_siblings(desktop)
+    (first, second), card = add_pair(desktop), desktop.add("b", days_ago=3)
+    desktop.col.db.execute("update cards set ivl = -5 where id = ?", second)
+    desktop.sync(upload=True)
+    before = desktop.schedule(second), desktop.schedule(first)
+    at = just_now(desktop)
+    result = make_engine().replay_answers([answer(first, kind, at), answer(card, 3, at)])
+    assert (result["skipped"], result["replayed"] + result["actions"]) == (0, 2)
+    desktop.sync()
+    assert desktop.schedule(first) != before[1]
+    assert desktop.schedule(second) == before[0]
+    assert desktop.col.db.scalar("select count() from cards where nid < 0") == 0
+
+
+@pytest.mark.parametrize(("kind", "queue"), [(f.RECORD_BURY_NOTE, -3), (f.RECORD_SUSPEND_NOTE, -1)])
+def test_a_damaged_note_can_be_buried_and_suspended(desktop, make_engine, kind, queue):
+    pair = add_pair(desktop)
+    desktop.col.db.execute("update notes set mod = 'x'")
+    desktop.sync(upload=True)
+    assert make_engine().replay_answers([answer(pair[0], kind, just_now(desktop))])["actions"] == 1
+    desktop.sync()
+    assert [desktop.schedule(card)[1] for card in pair] == [queue, queue]
+
+
+def test_a_note_with_too_few_fields_is_left_out(desktop, make_engine):
+    lost, card = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
+    desktop.col.db.execute("update notes set flds = 'a' where id = (select nid from cards where id = ?)", lost)
+    desktop.sync(upload=True)
+    assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [card]
+
+
+def test_a_card_whose_home_deck_is_gone_is_left_out(desktop, make_engine):
+    lost, card = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
+    filtered = desktop.col.decks.new_filtered("Cram")
+    desktop.col.db.execute("update cards set did = ?, odid = 12345 where id = ?", filtered, lost)
+    desktop.sync(upload=True)
+    assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [card]
+
+
+def test_a_damaged_note_is_left_out(desktop, make_engine):
+    lost, card = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
+    desktop.col.db.execute("update notes set mod = 'x' where id = (select nid from cards where id = ?)", lost)
+    desktop.sync(upload=True)
+    assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [card]
+    given = [answer(lost, f.RECORD_MARK_NOTE, just_now(desktop)), answer(card, 3, just_now(desktop))]
+    result = make_engine().replay_answers(given)
+    assert (result["skipped"], result["replayed"]) == (1, 1)
+
+
+def test_a_record_that_is_twice_in_a_log_counts_once(desktop, make_engine):
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    now = time.time()
+    given = [answer(card, 1, now - 60), answer(card, 3, now - 30), answer(card, 1, now - 60)]
+    result = make_engine().replay_answers(given)
+    assert (result["replayed"], result["already_recorded"]) == (2, 1)
+
+
+def test_a_filtered_deck_cannot_be_sent(desktop, make_engine):
+    desktop.add("a")
+    desktop.col.decks.new_filtered("Cram")
+    desktop.sync(upload=True)
+    with pytest.raises(EngineError, match="filtered"):
+        make_engine(decks=("Cram",)).build_cards()
+
+
+def test_only_decks_with_cards_count_for_the_limit(desktop, make_engine):
+    for i in range(70):
+        desktop.col.decks.id(f"Memory::{i:02}::Empty")
+    card = desktop.add("a", deck="Memory::50::Used")
+    desktop.sync(upload=True)
+    decks, cards = read_cards(make_engine().build_cards())
+    assert [(name, parent) for name, parent, *_ in decks] == [("Memory", 0xFFFF), ("50", 0), ("Used", 1)]
+    assert [(c["id"], c["deck"]) for c in cards] == [(card, 2)]
+
+
+def test_a_deck_without_cards_keeps_its_number(desktop, make_engine):
+    desktop.col.decks.id("Memory::Empty")
+    desktop.add("a")
+    desktop.sync(upload=True)
+    assert [deck[0] for deck in read_cards(make_engine().build_cards())[0]] == ["Memory", "Empty", "Verses"]
+
+
 def test_actions_are_done_again_on_a_replaced_collection(desktop, make_engine):
     card = desktop.add("a", days_ago=3)
     desktop.sync(upload=True)
@@ -969,6 +1128,236 @@ def test_one_overlong_card_does_not_stop_the_rest(desktop, make_engine):
     assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [good]
 
 
+def reader_counts(decks, cards, root):
+    """New cards and reviews of today in a deck, counted as StudyQueue::survey() in crosspoint-reader does."""
+    used = [[0, 0] for _ in decks]
+    counts = [0, 0]
+    for fresh in (False, True):
+        for card in cards:
+            above = [card["deck"]]
+            while above[-1] != root and decks[above[-1]][1] != 0xFFFF:
+                above.append(decks[above[-1]][1])
+            if card["day"] > 0 or card["due_at"] or (card["kind"] == f.KIND_NEW) != fresh or above[-1] != root:
+                continue
+            if any((fresh and used[d][0] >= decks[d][4]) or sum(used[d]) >= decks[d][5] for d in above):
+                continue
+            for deck in above:
+                used[deck][0 if fresh else 1] += 1
+            counts[0 if fresh else 1] += 1
+    return tuple(counts)
+
+
+def assert_counts_match(desktop, make_engine):
+    decks, cards = read_cards(make_engine().build_cards())
+    desktop.sync()
+    expected = {}
+
+    def walk(node):
+        expected[node.name] = (node.new_count, node.review_count)
+        for child in node.children:
+            walk(child)
+
+    walk(desktop.col.sched.deck_due_tree())
+    assert {deck[0]: reader_counts(decks, cards, i) for i, deck in enumerate(decks)} == {
+        deck[0]: expected[deck[0]] for deck in decks
+    }
+    return expected
+
+
+def test_every_deck_has_as_many_cards_as_in_anki(desktop, make_engine, clock):
+    set_limits(desktop, 2, reviews=5)
+    names = ["Memory::Catechism", "Memory::Verses", "Memory::Verses::Psalms"]
+    reviews = {name: [desktop.add(f"r{name}{i}", deck=name, days_ago=9) for i in range(6)] for name in names}
+    with clock.at(time.time() - DAY):
+        desktop.col.sched.set_due_date([card for cards in reviews.values() for card in cards], "0")
+    for name in names:
+        for i in range(3):
+            desktop.add(f"n{name}{i}", deck=name)
+    desktop.sync(upload=True)
+    counts = assert_counts_match(desktop, make_engine)
+    assert counts["Memory"] == counts["Verses"] == counts["Psalms"] == (0, 5)
+
+    # What was studied today is off the limits of a deck and the ones above it.
+    at = just_now(desktop)
+    make_engine().replay_answers([answer(card, 3, at + i / 100) for i, card in enumerate(reviews[names[2]][:2])])
+    desktop.sync()
+    counts = assert_counts_match(desktop, make_engine)
+    assert (counts["Memory"][1], counts["Catechism"][1], counts["Psalms"][1]) == (3, 5, 3)
+
+
+def test_a_subdeck_brings_no_sibling_of_a_card_for_the_same_day(desktop, make_engine):
+    col = desktop.col
+    note = col.new_note(col.models.by_name("Basic (and reversed card)"))
+    note["Front"], note["Back"] = "text", "reference"
+    col.add_note(note, col.decks.id("Memory::A"))
+    first, second = note.card_ids()
+    col.set_deck([second], col.decks.id("Memory::B"))
+    for bury in (True, False):
+        config = col.decks.config_dict_for_deck_id(col.decks.id("Memory"))
+        config["new"]["bury"] = bury
+        col.decks.update_config(config)
+        desktop.sync(upload=True)
+        _, cards = read_cards(make_engine().build_cards())
+        assert {c["id"]: c["day"] for c in cards} == {first: 0, second: 1 if bury else 0}
+
+
+def test_limits_from_the_top_hold_for_subdecks_too(desktop, make_engine):
+    set_limits(desktop, 2)
+    desktop.col.set_config("applyAllParentLimits", True)
+    for name in ("Memory::A", "Memory::B"):
+        for i in range(4):
+            desktop.add(f"{name}{i}", deck=name)
+    desktop.sync(upload=True)
+    _, cards = read_cards(make_engine().build_cards())
+    assert sum(c["day"] == 0 for c in cards) == 2
+
+
+def test_cards_for_subdecks_come_after_the_whole_week(desktop, make_engine, monkeypatch):
+    monkeypatch.setattr("anki_crosspoint_api.engine.MAX_CARDS", 20)
+    set_limits(desktop, 2)
+    for name in ("Memory::A", "Memory::B", "Memory::C"):
+        for i in range(9):
+            desktop.add(f"{name}{i}", deck=name)
+    desktop.sync(upload=True)
+    _, cards = read_cards(make_engine().build_cards())
+    desktop.col.set_config("applyAllParentLimits", True)
+    desktop.sync()
+    _, only_parents = read_cards(make_engine().build_cards())
+    assert [c["day"] for c in only_parents] == [day for day in range(7) for _ in range(2)]
+    assert [c["id"] for c in cards[:14]] == [c["id"] for c in only_parents]
+    assert [c["day"] for c in cards[14:]] == [0, 0, 1, 1, 2, 2]
+
+
+def test_a_subdeck_can_show_a_card_before_its_parent_does(desktop, make_engine):
+    set_limits(desktop, 5)
+    config = desktop.col.decks.get_config(desktop.col.decks.add_config_returning_id("top"))
+    config["new"]["perDay"] = 1
+    desktop.col.decks.update_config(config)
+    top = desktop.col.decks.by_name("Memory")
+    top["conf"] = config["id"]
+    desktop.col.decks.save(top)
+    ids = [desktop.add(f"a{i}", deck="Memory::A") for i in range(8)]
+    desktop.sync(upload=True)
+    _, cards = read_cards(make_engine().build_cards())
+    # In the order of the parent deck, which shows one a day.
+    assert [(c["id"], c["day"]) for c in cards] == list(zip(ids, [0] * 5 + [1] * 3, strict=True))
+
+
+def test_other_cards_take_the_place_of_buried_siblings(desktop, make_engine):
+    set_limits(desktop, 2)
+    col = desktop.col
+    config = col.decks.config_dict_for_deck_id(col.decks.id("Memory"))
+    config["new"]["bury"] = True
+    col.decks.update_config(config)
+    for i in range(5):
+        note = col.new_note(col.models.by_name("Basic (and reversed card)"))
+        note["Front"], note["Back"] = f"text {i}", f"reference {i}"
+        col.add_note(note, col.decks.id("Memory::A"))
+        col.set_deck([note.card_ids()[1]], col.decks.id("Memory::B"))
+    desktop.sync(upload=True)
+    decks, cards = read_cards(make_engine().build_cards())
+    counts = {deck[0]: reader_counts(decks, cards, i) for i, deck in enumerate(decks)}
+    assert counts == {"Memory": (2, 0), "A": (2, 0), "B": (2, 0), "Verses": (0, 0)}
+    today = [c["note"] for c in cards if c["day"] == 0]
+    assert len(today) == len(set(today)) == 4
+
+
+@pytest.mark.parametrize("learning", [False, True])
+def test_which_siblings_are_buried(desktop, make_engine, clock, learning):
+    """A new card does not bury a due review, but a card in its learning steps does."""
+    col = desktop.col
+    config = col.decks.config_dict_for_deck_id(col.decks.id("Memory"))
+    config["new"]["bury"] = config["rev"]["bury"] = True
+    col.decks.update_config(config)
+    if not learning:
+        set_limits(desktop, 5, reviews=0)
+    note = col.new_note(col.models.by_name("Basic (and reversed card)"))
+    note["Front"], note["Back"] = "text", "reference"
+    col.add_note(note, col.decks.id("Memory::A"))
+    first, second = note.card_ids()
+    col.set_deck([second], col.decks.id("Memory::B"))
+    with clock.at(time.time() - DAY):
+        col.sched.set_due_date([second], "0")
+    if learning:
+        col.db.execute(
+            "update cards set type = 1, queue = 1, due = ?, left = 1001 where id = ?", int(time.time()), first
+        )
+    assert col.db.scalar("select queue from cards where id = ?", second) == 2
+    if not learning:
+        for name in ("Memory::A", "Memory::B"):
+            deck = col.decks.by_name(name)
+            deck["reviewLimit"] = 5
+            col.decks.save(deck)
+    desktop.sync(upload=True)
+    _, cards = read_cards(make_engine().build_cards())
+    days = {c["id"]: c["day"] for c in cards}
+    assert days[first] == 0
+    assert days[second] == (1 if learning else 0)
+
+
+def turn_on_burying(col):
+    config = col.decks.config_dict_for_deck_id(col.decks.id("Memory"))
+    config["new"]["bury"] = config["rev"]["bury"] = True
+    col.decks.update_config(config)
+
+
+def test_siblings_stay_apart_in_the_deck_above(desktop, make_engine):
+    col = desktop.col
+    set_limits(desktop, 0, reviews=50)
+    turn_on_burying(col)
+    config = col.decks.get_config(col.decks.add_config_returning_id("top"))
+    config["rev"]["perDay"], config["new"]["perDay"] = 2, 0
+    config["new"]["bury"] = config["rev"]["bury"] = True
+    col.decks.update_config(config)
+    top = col.decks.by_name("Memory")
+    top["conf"] = config["id"]
+    col.decks.save(top)
+    older = [desktop.add(f"older {i}", deck="Memory::A", days_ago=9) for i in range(2)]
+    note = col.new_note(col.models.by_name("Basic (and reversed card)"))
+    note["Front"], note["Back"] = "text", "reference"
+    col.add_note(note, col.decks.id("Memory::A"))
+    first, second = note.card_ids()
+    col.set_deck([second], col.decks.id("Memory::B"))
+    col.sched.set_due_date([*older, first], "0")
+    col.sched.set_due_date([second], "1")
+    col.db.execute("update cards set due = due - 2 where id in (?, ?)", *older)
+    desktop.sync(upload=True)
+    _, cards = read_cards(make_engine().build_cards())
+    assert {c["id"]: c["day"] for c in cards} == {**dict.fromkeys(older, 0), first: 0, second: 2}
+
+
+def test_a_damaged_sibling_in_another_deck_does_not_stop_the_rest(desktop, make_engine):
+    col = desktop.col
+    turn_on_burying(col)
+    note = col.new_note(col.models.by_name("Basic (and reversed card)"))
+    note["Front"], note["Back"] = "text", "reference"
+    col.add_note(note, col.decks.id("Memory::A"))
+    first, second = note.card_ids()
+    col.set_deck([second], col.decks.id("Other"))
+    desktop.sync(upload=True)
+    engine = make_engine()
+    engine.build_cards()
+    with sqlite3.connect(engine._path) as db:
+        db.execute("update cards set ivl = -5 where id = ?", (second,))
+    assert [c["id"] for c in read_cards(engine.build_cards())[1]] == [first]
+
+
+def test_a_card_left_in_the_preview_queue_is_sent(desktop, make_engine):
+    card = desktop.add("previewed", deck="Memory::A")
+    desktop.col.db.execute("update cards set queue = 4, due = ? where id = ?", int(time.time()), card)
+    desktop.sync(upload=True)
+    assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [card]
+
+
+def test_all_of_the_file_is_as_of_one_moment(desktop, make_engine, monkeypatch):
+    review_card(desktop, "r")
+    desktop.sync(upload=True)
+    next_day = desktop.col._backend.sched_timing_today().next_day_at
+    monkeypatch.setattr("anki_crosspoint_api.engine.time", SimpleNamespace(time=lambda: next_day + 60.0))
+    data = make_engine().build_cards()
+    assert struct.unpack_from("<I", data, 28) == (next_day,)
+
+
 def test_a_higher_limit_for_today_reaches_the_reader(desktop, make_engine):
     for i in range(10):
         desktop.add(f"n{i}")
@@ -1025,8 +1414,8 @@ def test_buttons_match_what_the_replay_does(desktop, make_engine):
     desktop.sync(upload=True)
     _, listed = read_cards(make_engine().build_cards())
     listed = {c["id"]: c for c in listed}
-    now = time.time()
-    make_engine().replay_answers([answer(c, 1 + i % 4, now - 60 + i) for i, c in enumerate(cards)])
+    now = just_now(desktop)
+    make_engine().replay_answers([answer(c, 1 + i % 4, now + i / 100) for i, c in enumerate(cards)])
     desktop.sync()
     for i, card in enumerate(cards):
         interval = desktop.history(card)[-1][2]
@@ -1038,6 +1427,8 @@ def test_buttons_match_what_the_replay_does(desktop, make_engine):
 def test_learning_cards_due_later_today_are_included(desktop, make_engine):
     card = desktop.add("n", days_ago=1)
     now = time.time()
+    if now + 900 > day_start(desktop) + DAY:
+        pytest.skip("the day ends before the card is due")
     desktop.answer(card, 1, now - 5)
     desktop.answer(card, 3, now)
     desktop.sync(upload=True)
