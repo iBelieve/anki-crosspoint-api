@@ -9,9 +9,9 @@ import re
 import secrets
 import shutil
 import time
-from collections.abc import Container, Iterator, Sequence
+from collections.abc import Container, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from anki.collection import Collection
@@ -101,6 +101,13 @@ class ReplayResult:
     skipped: int = 0  # the card is gone, the time cannot be right, or Anki refused it
 
 
+@dataclass
+class _ChosenCards:
+    cards: dict[int, Card]  # by card id, in the file's order
+    deck_index: dict[int, int]  # deck id to its place in the file
+    notes: dict[int, int] = field(default_factory=dict)  # note id to a small number
+
+
 class Engine:
     def __init__(self, data_dir: Path, config: Config, clock: Clock) -> None:
         self._data_dir = data_dir
@@ -127,8 +134,8 @@ class Engine:
             self._pull(col)
         # Finding a later day's cards means taking earlier ones out of the
         # queue, so that happens on a copy.
-        with self._copy() as copy, self._open(copy) as col:
-            return write_card_file(self._choose_cards(col))
+        with self._copy() as copy:
+            return write_card_file(self._choose_cards(copy))
 
     # Syncing
 
@@ -538,47 +545,43 @@ class Engine:
 
     # Choosing cards
 
-    def _choose_cards(self, col: Collection) -> CardFile:
+    def _choose_cards(self, path: Path) -> CardFile:
+        """Uses up the collection at `path`."""
         now = time.time()
-        first_day_start = col._backend.sched_timing_today().next_day_at - SECONDS_PER_DAY
-        listed = [self._deck_id(col, name) for name in self._config.decks]
-        # A deck under another listed one is already part of it.
-        roots = [i for i in dict.fromkeys(listed) if not any(p["id"] in listed for p in col.decks.parents(i))]
-        self._delete_unusable_cards(col, roots)
-        # Cards borrowed by filtered decks go back to their own decks first.
-        for deck in col.decks.all():
-            if deck["dyn"]:
-                col.sched.empty_filtered_deck(DeckId(deck["id"]))
-        decks, deck_index = self._deck_table(col, roots)
-        # Anki's option "Limits start from top".
-        own_limits_ignored = bool(col.get_config("applyAllParentLimits", False))
+        with self._open(path) as col:
+            listed = [self._deck_id(col, name) for name in self._config.decks]
+            # A deck under another listed one is already part of it.
+            roots = [i for i in dict.fromkeys(listed) if not any(p["id"] in listed for p in col.decks.parents(i))]
+            self._delete_unusable_cards(col, roots)
+            # Cards borrowed by filtered decks go back to their own decks first.
+            for deck in col.decks.all():
+                if deck["dyn"]:
+                    col.sched.empty_filtered_deck(DeckId(deck["id"]))
+            decks, deck_index = self._deck_table(col, roots)
+        unchanged = Path(shutil.copy(path, path.with_name("subdecks.anki2")))
 
-        cards: list[Card] = []
-        notes: dict[int, int] = {}
-        for day in range(self._config.days):
-            day_start = first_day_start + day * SECONDS_PER_DAY
-            noon = day_start + SECONDS_PER_DAY // 2
-            with self._clock.at(now if day == 0 else noon):
-                # Brings back what was buried until this day.
-                col._backend.sched_timing_today()
-                chosen: dict[int, SchedulingStates] = {}
+        chosen = _ChosenCards({}, deck_index)
+        with self._open(path) as col:
+            first_day_start = col._backend.sched_timing_today().next_day_at - SECONDS_PER_DAY
+            learn_ahead_secs = col.get_preferences().scheduling.learn_ahead_secs
+            new_ignores_review_limit = bool(col.get_config("newCardsIgnoreReviewLimit", False))
+            # Anki's option "Limits start from top".
+            limits_from_top = bool(col.get_config("applyAllParentLimits", False))
+            for day, day_start in self._each_day(col, first_day_start, now):
+                found: dict[int, SchedulingStates] = {}
                 for root in roots:
-                    chosen |= self._queue(col, root)
+                    found |= self._queue(col, root)
                     if day == 0:
-                        chosen |= self._later_today(col, root, chosen)
-                # The coming days need about as many cards as this one.
-                room = MAX_CARDS - len(cards) - (self._config.days - day) * len(chosen)
-                if room > 0 and not own_limits_ignored:
-                    subdecks = [DeckId(i) for i in deck_index if i not in roots]
-                    extra = self._extra_cards(col, subdecks, chosen)
-                    chosen |= dict(list(extra.items())[:room])
-                cards += [
-                    self._card(col, card_id, states, day, day_start, deck_index, notes)
-                    for card_id, states in chosen.items()
-                ]
-                # Out of the way, so that the next day brings the next cards.
-                if chosen:
-                    col.sched.suspend_cards([CardId(card_id) for card_id in chosen])
+                        found |= self._later_today(col, root, found)
+                for card_id, states in found.items():
+                    chosen.cards[card_id] = self._card(col, card_id, states, day, day_start, chosen)
+                _suspend(col, found)
+        subdecks = [DeckId(i) for i in deck_index if i not in roots]
+        if subdecks and not limits_from_top:
+            with self._open(unchanged) as col:
+                self._add_cards_of_subdecks(col, subdecks, chosen, first_day_start, now)
+
+        cards = list(chosen.cards.values())
         if len(cards) > MAX_CARDS:
             log.warning("leaving out %d cards over the limit", len(cards) - MAX_CARDS)
         log.info("card file: %d cards", len(cards))
@@ -593,11 +596,44 @@ class Engine:
             created_at=int(now),
             first_day_start=first_day_start,
             day_count=self._config.days,
-            learn_ahead_secs=col.get_preferences().scheduling.learn_ahead_secs,
-            new_ignores_review_limit=bool(col.get_config("newCardsIgnoreReviewLimit", False)),
+            learn_ahead_secs=learn_ahead_secs,
+            new_ignores_review_limit=new_ignores_review_limit,
             decks=decks,
             cards=cards,
         )
+
+    def _each_day(self, col: Collection, first_day_start: int, now: float) -> Iterator[tuple[int, int]]:
+        """Each day's number and start, with Anki's clock set to that day."""
+        for day in range(self._config.days):
+            day_start = first_day_start + day * SECONDS_PER_DAY
+            with self._clock.at(now if day == 0 else day_start + SECONDS_PER_DAY // 2):
+                # Brings back what was buried until this day.
+                col._backend.sched_timing_today()
+                yield day, day_start
+
+    def _add_cards_of_subdecks(
+        self, col: Collection, subdecks: Sequence[DeckId], chosen: _ChosenCards, first_day_start: int, now: float
+    ) -> None:
+        """Adds the cards that a deck shows when it is opened on its own, within its own
+        limits, but that the deck above it has no room for that day.
+
+        They go after all cards of that one, so that the reader does not count them for
+        it. One that it shows on a later day only gets the earlier day."""
+        above = dict(chosen.cards)
+        taken: set[int] = set()
+        for day, day_start in self._each_day(col, first_day_start, now):
+            seen = [card_id for card_id, card in above.items() if card.day == day and card_id not in taken]
+            _bury_siblings(col, seen)
+            for deck_id in subdecks:
+                found = self._queue(col, deck_id)
+                for card_id, states in found.items():
+                    earlier = chosen.cards.get(card_id)
+                    if len(chosen.cards) < MAX_CARDS if earlier is None else earlier.day > day:
+                        chosen.cards[card_id] = self._card(col, card_id, states, day, day_start, chosen)
+                _bury_siblings(col, list(found))
+                seen += found
+            _suspend(col, seen)
+            taken.update(seen)
 
     def _queue(self, col: Collection, root: DeckId) -> dict[int, SchedulingStates]:
         """What Anki would show now, in Anki's order and within its limits."""
@@ -605,38 +641,6 @@ class Engine:
         assert isinstance(col.sched, Scheduler)
         queued = col.sched.get_queued_cards(fetch_limit=MAX_CARDS)
         return {q.card.id: q.states for q in queued.cards}
-
-    def _extra_cards(
-        self, col: Collection, subdecks: Sequence[DeckId], chosen: dict[int, SchedulingStates]
-    ) -> dict[int, SchedulingStates]:
-        """Cards that a deck shows when it is opened on its own, within its own limits,
-        but that the deck above it has no room for. They go after the cards of that
-        one, so that the reader does not count them for it."""
-        # As in Anki, a card stays away on a day when its deck buries it beside a sibling.
-        buried_by_note: dict[int, set[int]] = {}
-
-        def is_buried(card_id: int) -> bool:
-            card = col.get_card(CardId(card_id))
-            config = col.decks.config_dict_for_deck_id(card.did)
-            buried = buried_by_note.setdefault(card.nid, set())
-            result = card.queue in buried
-            if card.queue != QUEUE_TYPE_LRN and not result:
-                options = (
-                    (QUEUE_TYPE_NEW, config["new"]["bury"]),
-                    (QUEUE_TYPE_REV, config["rev"]["bury"]),
-                    (QUEUE_TYPE_DAY_LEARN_RELEARN, config.get("buryInterdayLearning", False)),
-                )
-                buried.update(queue for queue, on in options if on)
-            return result
-
-        for card_id in chosen:
-            is_buried(card_id)
-        extra: dict[int, SchedulingStates] = {}
-        for deck_id in subdecks:
-            for card_id, states in self._queue(col, deck_id).items():
-                if card_id not in chosen and card_id not in extra and not is_buried(card_id):
-                    extra[card_id] = states
-        return extra
 
     def _delete_unusable_cards(self, col: Collection, roots: Sequence[DeckId]) -> None:
         """Takes the cards that the reader cannot show out of this copy, before Anki
@@ -683,14 +687,13 @@ class Engine:
         states: SchedulingStates,
         day: int,
         day_start: int,
-        deck_index: dict[int, int],
-        notes: dict[int, int],
+        chosen: _ChosenCards,
     ) -> Card:
         card = col.get_card(CardId(card_id))
         content = self._content(card)
         return Card(
             card_id=card_id,
-            deck=deck_index[card.did],
+            deck=chosen.deck_index[card.did],
             day=day,
             kind=card.type,
             question=content.question,
@@ -704,7 +707,7 @@ class Engine:
             due_at=card.due if card.queue == QUEUE_TYPE_LRN and (day == 0 or card.due >= day_start) else 0,
             steps_left=card.left % 1000,
             # Anki's note ids do not fit; a number per note is enough to match siblings.
-            note=notes.setdefault(card.nid, len(notes)) & 0xFFFF,
+            note=chosen.notes.setdefault(card.nid, len(chosen.notes)) & 0xFFFF,
             flagged=card.user_flag() != 0,
             marked=card.note().has_tag(MARKED_TAG),
         )
@@ -791,6 +794,33 @@ _SYNCED = (SyncCollectionResponse.NO_CHANGES, SyncCollectionResponse.NORMAL_SYNC
 
 def _record_key(answer: Answer) -> str:
     return f"{answer.card_id} {answer.answered_at_ms} {answer.rating}"
+
+
+def _suspend(col: Collection, card_ids: Iterable[int]) -> None:
+    """Out of the way, so that the next day brings the next cards."""
+    if ids := [CardId(card_id) for card_id in dict.fromkeys(card_ids)]:
+        col.sched.suspend_cards(ids)
+
+
+def _bury_siblings(col: Collection, card_ids: Sequence[int]) -> None:
+    """Buries what Anki buries once these cards are answered."""
+    chosen = set(card_ids)
+    found: set[int] = set()
+    for card_id in card_ids:
+        card = col.get_card(CardId(card_id))
+        config = col.decks.config_dict_for_deck_id(card.did)
+        # In the order in which Anki brings cards. One never buries a kind before its own.
+        kinds = (
+            (QUEUE_TYPE_LRN, False),
+            (QUEUE_TYPE_DAY_LEARN_RELEARN, config.get("buryInterdayLearning", False)),
+            (QUEUE_TYPE_REV, config["rev"]["bury"]),
+            (QUEUE_TYPE_NEW, config["new"]["bury"]),
+        )
+        first = [queue for queue, _ in kinds].index(card.queue)
+        if queues := [int(queue) for queue, buries in kinds[first:] if buries]:
+            found.update(_db(col).list(f"select id from cards where nid = ? and queue in {_id_list(queues)}", card.nid))
+    if siblings := [CardId(i) for i in found if i not in chosen]:
+        col.sched.bury_cards(siblings, manual=False)
 
 
 def _without_unused_decks(decks: Sequence[Deck], cards: Sequence[Card]) -> tuple[list[Deck], list[Card]]:

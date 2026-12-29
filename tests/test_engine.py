@@ -1210,7 +1210,7 @@ def test_limits_from_the_top_hold_for_subdecks_too(desktop, make_engine):
     assert sum(c["day"] == 0 for c in cards) == 2
 
 
-def test_cards_for_subdecks_leave_room_for_the_whole_week(desktop, make_engine, monkeypatch):
+def test_cards_for_subdecks_come_after_the_whole_week(desktop, make_engine, monkeypatch):
     monkeypatch.setattr("anki_crosspoint_api.engine.MAX_CARDS", 20)
     set_limits(desktop, 2)
     for name in ("Memory::A", "Memory::B", "Memory::C"):
@@ -1218,10 +1218,79 @@ def test_cards_for_subdecks_leave_room_for_the_whole_week(desktop, make_engine, 
             desktop.add(f"{name}{i}", deck=name)
     desktop.sync(upload=True)
     _, cards = read_cards(make_engine().build_cards())
-    per_day = [sum(c["day"] == day for c in cards) for day in range(7)]
-    assert per_day[0] == 6
-    assert min(per_day) >= 2
-    assert len(cards) == 20
+    desktop.col.set_config("applyAllParentLimits", True)
+    desktop.sync()
+    _, only_parents = read_cards(make_engine().build_cards())
+    assert [c["day"] for c in only_parents] == [day for day in range(7) for _ in range(2)]
+    assert [c["id"] for c in cards[:14]] == [c["id"] for c in only_parents]
+    assert [c["day"] for c in cards[14:]] == [0, 0, 1, 1, 2, 2]
+
+
+def test_a_subdeck_can_show_a_card_before_its_parent_does(desktop, make_engine):
+    set_limits(desktop, 5)
+    config = desktop.col.decks.get_config(desktop.col.decks.add_config_returning_id("top"))
+    config["new"]["perDay"] = 1
+    desktop.col.decks.update_config(config)
+    top = desktop.col.decks.by_name("Memory")
+    top["conf"] = config["id"]
+    desktop.col.decks.save(top)
+    ids = [desktop.add(f"a{i}", deck="Memory::A") for i in range(8)]
+    desktop.sync(upload=True)
+    _, cards = read_cards(make_engine().build_cards())
+    # In the order of the parent deck, which shows one a day.
+    assert [(c["id"], c["day"]) for c in cards] == list(zip(ids, [0] * 5 + [1] * 3, strict=True))
+
+
+def test_other_cards_take_the_place_of_buried_siblings(desktop, make_engine):
+    set_limits(desktop, 2)
+    col = desktop.col
+    config = col.decks.config_dict_for_deck_id(col.decks.id("Memory"))
+    config["new"]["bury"] = True
+    col.decks.update_config(config)
+    for i in range(5):
+        note = col.new_note(col.models.by_name("Basic (and reversed card)"))
+        note["Front"], note["Back"] = f"text {i}", f"reference {i}"
+        col.add_note(note, col.decks.id("Memory::A"))
+        col.set_deck([note.card_ids()[1]], col.decks.id("Memory::B"))
+    desktop.sync(upload=True)
+    decks, cards = read_cards(make_engine().build_cards())
+    counts = {deck[0]: reader_counts(decks, cards, i) for i, deck in enumerate(decks)}
+    assert counts == {"Memory": (2, 0), "A": (2, 0), "B": (2, 0), "Verses": (0, 0)}
+    today = [c["note"] for c in cards if c["day"] == 0]
+    assert len(today) == len(set(today)) == 4
+
+
+@pytest.mark.parametrize("learning", [False, True])
+def test_which_siblings_are_buried(desktop, make_engine, clock, learning):
+    """A new card does not bury a due review, but a card in its learning steps does."""
+    col = desktop.col
+    config = col.decks.config_dict_for_deck_id(col.decks.id("Memory"))
+    config["new"]["bury"] = config["rev"]["bury"] = True
+    col.decks.update_config(config)
+    if not learning:
+        set_limits(desktop, 5, reviews=0)
+    note = col.new_note(col.models.by_name("Basic (and reversed card)"))
+    note["Front"], note["Back"] = "text", "reference"
+    col.add_note(note, col.decks.id("Memory::A"))
+    first, second = note.card_ids()
+    col.set_deck([second], col.decks.id("Memory::B"))
+    with clock.at(time.time() - DAY):
+        col.sched.set_due_date([second], "0")
+    if learning:
+        col.db.execute(
+            "update cards set type = 1, queue = 1, due = ?, left = 1001 where id = ?", int(time.time()), first
+        )
+    assert col.db.scalar("select queue from cards where id = ?", second) == 2
+    if not learning:
+        for name in ("Memory::A", "Memory::B"):
+            deck = col.decks.by_name(name)
+            deck["reviewLimit"] = 5
+            col.decks.save(deck)
+    desktop.sync(upload=True)
+    _, cards = read_cards(make_engine().build_cards())
+    days = {c["id"]: c["day"] for c in cards}
+    assert days[first] == 0
+    assert days[second] == (1 if learning else 0)
 
 
 def test_a_higher_limit_for_today_reaches_the_reader(desktop, make_engine):
