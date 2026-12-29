@@ -80,7 +80,7 @@ MAX_ID_SHIFT_MS = 500
 KEPT_RECORDS = 100_000  # several of the longest logs that app.py accepts
 RED_FLAG = 1
 MARKED_TAG = "marked"  # what Anki's "Mark Note" adds
-_LATEX = re.compile(r"\[(?:latex|\$\$?)\]", re.IGNORECASE)
+_LATEX = re.compile(r"\[(latex|\$\$?)\].+?\[/\1\]", re.IGNORECASE | re.DOTALL)
 _TYPED_ANSWER = re.compile(r"\[\[type:(?:nc:)?(cloze:)?([^\]]+)\]\]")
 
 
@@ -526,6 +526,7 @@ class Engine:
                 # Brings back what was buried until this day.
                 col._backend.sched_timing_today()
                 for root in roots:
+                    shown: dict[int, Card | None] = {}
                     left_out = None
                     while left_out != []:  # others can take their place
                         chosen = self._queue(col, root)
@@ -534,7 +535,9 @@ class Engine:
                         found: list[Card] = []
                         left_out = []
                         for card_id, states in chosen:
-                            card = self._card(col, card_id, states, day, day_start, deck_index, notes)
+                            if card_id not in shown:
+                                shown[card_id] = self._card(col, card_id, states, day, day_start, deck_index, notes)
+                            card = shown[card_id]
                             if card is None:
                                 left_out.append(CardId(card_id))
                             else:
@@ -548,7 +551,10 @@ class Engine:
         if len(cards) > MAX_CARDS:
             log.warning("leaving out %d cards over the limit", len(cards) - MAX_CARDS)
         log.info("card file: %d cards", len(cards))
-        decks, cards = _without_unused_decks(decks, cards[:MAX_CARDS])
+        cards = cards[:MAX_CARDS]
+        # Only if needed: the reader finds the deck being studied by its number.
+        if len(decks) > MAX_DECKS:
+            decks, cards = _without_unused_decks(decks, cards)
         if len(decks) > MAX_DECKS:
             raise EngineError(f"{len(decks)} decks are more than the reader's {MAX_DECKS}")
         return CardFile(
@@ -596,7 +602,7 @@ class Engine:
             return None
         card = col.get_card(CardId(card_id))
         content = self._content(card)
-        if not (content.question and content.answer) or _LATEX.search(content.question + content.answer):
+        if not all(side and not _LATEX.search(side) for side in (content.question, content.answer)):
             log.warning("left out: card %d has a side without text, or LaTeX", card_id)
             return None
         shown = Card(

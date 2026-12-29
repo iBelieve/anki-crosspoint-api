@@ -884,7 +884,7 @@ def test_cards_that_need_pictures_are_left_out(desktop, make_engine):
     desktop.add("<img src=a.png>")
     desktop.add("q", back="<img src=a.png>")
     desktop.add("area", back="[latex]$r^2$[/latex] (circle)")
-    card = desktop.add("good")
+    card = desktop.add("good", back="USD [$]")
     desktop.sync(upload=True)
     assert {c["id"] for c in read_cards(make_engine().build_cards())[1]} == {card}
 
@@ -946,6 +946,13 @@ def test_only_decks_with_cards_count_for_the_limit(desktop, make_engine):
     decks, cards = read_cards(make_engine().build_cards())
     assert [(name, parent) for name, parent, *_ in decks] == [("Memory", 0xFFFF), ("50", 0), ("Used", 1)]
     assert [(c["id"], c["deck"]) for c in cards] == [(card, 2)]
+
+
+def test_a_deck_without_cards_keeps_its_number(desktop, make_engine):
+    desktop.col.decks.id("Memory::Empty")
+    desktop.add("a")
+    desktop.sync(upload=True)
+    assert [deck[0] for deck in read_cards(make_engine().build_cards())[0]] == ["Memory", "Empty", "Verses"]
 
 
 def test_actions_are_done_again_on_a_replaced_collection(desktop, make_engine):
