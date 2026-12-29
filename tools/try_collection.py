@@ -13,6 +13,7 @@ import os
 import pathlib
 import random
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -31,7 +32,7 @@ from anki_crosspoint_api.formats import Answer, write_answer_log
 src, W = map(pathlib.Path, sys.argv[1:3])
 R = pathlib.Path(__file__).resolve().parent.parent
 W.mkdir(parents=True, exist_ok=True)
-TOKEN = "local-test-" + "x" * 32
+TOKEN = secrets.token_hex(32)
 
 
 def port():
