@@ -81,8 +81,8 @@ def test_layout_drops_lines_without_content():
     layout = CardLayout(("Where?", "{A}"), ("<b>{Topic}</b>", "{A} ({B})", "{Notes}"))
     fields = {"A": "x", "B": "", "Topic": "&nbsp;", "Notes": "n<br>m"}
     content = render_layout(layout, fields, 0)
-    assert content.question == "Where?<br/>x"
-    assert content.answer == "x ()<br/>n<br/>m"
+    assert content.question == "Where?</p><p>x"
+    assert content.answer == "x ()</p><p>n<br/>m"
     assert content.hint == ""
 
 

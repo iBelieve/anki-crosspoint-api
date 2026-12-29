@@ -46,6 +46,9 @@ _INVISIBLE = re.compile("[\u00ad\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\uf
 _SMALL_CAPITALS = str.maketrans("ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘꞯʀꜱᴛᴜᴠᴡʏᴢ", "ABCDEFGHIJKLMNOPQRSTUVWYZ")
 _FIELD = re.compile(r"\{([^{}]+)\}")
 
+# The reader puts the text in a <p>.
+PARAGRAPH_BREAK = "</p><p>"
+
 _WORD = re.compile(r"\b(\w)[\w'’-]*")
 _SPACE_BETWEEN_LETTERS = re.compile(r"(?<=\w)[^\S\n]+(?=\w)")
 
@@ -210,14 +213,14 @@ def render_layout(layout: CardLayout, fields: Mapping[str, str], interval: int) 
 
 
 def _fill(lines: tuple[str, ...], fields: Mapping[str, str]) -> str:
-    """Leaves out a line whose fields are all empty."""
+    """Makes each line a paragraph, and leaves out one whose fields are all empty."""
     out = []
     for line in lines:
         names = _FIELD.findall(line)
         if names and not any(to_text(fields[name]) for name in names):
             continue
         out.append(to_markup(_FIELD.sub(lambda match: fields[match[1]], line)))
-    return "<br/>".join(out)
+    return PARAGRAPH_BREAK.join(out)
 
 
 def render_templates(question_html: str, answer_html: str) -> Content:
