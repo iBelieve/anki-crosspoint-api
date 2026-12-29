@@ -61,10 +61,13 @@ def test_refuses_what_is_not_an_answer_log(client, tmp_path):
 
 def test_a_failed_sync_is_not_confirmed(client, tmp_path):
     # The server has no collection, so the worker gives up.
-    log = f.write_answer_log([answer(1, 3, time.time())])
-    for _ in range(2):
-        assert client.post("/api/v1/answers", headers=AUTH, data=log).status_code == 502
-    assert len(list((tmp_path / "data/answers").iterdir())) == 1  # the same log is kept once
+    earlier = f.write_answer_log([answer(2, 3, time.time())])
+    log = [answer(1, 3, time.time())]
+    longer = f.write_answer_log([*log, f.Answer(0, 0, 0, f.RECORD_SENDING)])
+    for data in (earlier, f.write_answer_log(log), longer, longer):
+        assert client.post("/api/v1/answers", headers=AUTH, data=data).status_code == 502
+    # Only the last of the logs that grew.
+    assert [p.read_bytes() for p in sorted((tmp_path / "data/answers").iterdir())] == [earlier, longer]
 
 
 def test_refuses_to_start_with_a_weak_token(tmp_path):
@@ -72,10 +75,18 @@ def test_refuses_to_start_with_a_weak_token(tmp_path):
         create_app(tmp_path, Path("config.toml"), SHIM, "short")
 
 
-def test_a_string_is_not_a_list(tmp_path):
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (('["Bible"]', '"Bible"'), "list of strings"),
+        (("full_until = 13", 'full_until = "13"'), "whole numbers"),
+        (('initials = "', 'initials = 5 # "'), "name of a field"),
+    ],
+)
+def test_refuses_the_wrong_kind_of_setting(tmp_path, change, message):
     path = tmp_path / "config.toml"
-    path.write_text('decks = "Bible"')
-    with pytest.raises(ConfigError, match="list of strings"):
+    path.write_text((Path(__file__).parent.parent / "config.toml").read_text().replace(*change))
+    with pytest.raises(ConfigError, match=message):
         load_config(path)
 
 

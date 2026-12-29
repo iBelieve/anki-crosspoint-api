@@ -18,10 +18,12 @@ from anki.collection import Collection
 
 # isort: split
 # After anki.collection, because importing anki.cards first is a circular import.
+from anki import hooks
 from anki.cards import Card as AnkiCard
 from anki.cards import CardId
 from anki.consts import (
     CARD_TYPE_REV,
+    MODEL_STD,
     QUEUE_TYPE_LRN,
     QUEUE_TYPE_MANUALLY_BURIED,
     QUEUE_TYPE_SIBLING_BURIED,
@@ -34,6 +36,8 @@ from anki.consts import (
 from anki.dbproxy import DBProxy
 from anki.decks import DeckDict, DeckId
 from anki.errors import DBError, InvalidInput, NotFoundError
+from anki.latex import on_card_did_render
+from anki.models import NotetypeId
 from anki.scheduler.v3 import Scheduler
 from anki.scheduler_pb2 import CardAnswer, SchedulingState, SchedulingStates
 from anki.sync_pb2 import SyncCollectionResponse
@@ -62,6 +66,10 @@ from .formats import (
 )
 
 log = logging.getLogger(__name__)
+
+# It would put an error message in place of a formula, because the finished
+# images are not synced to here.
+hooks.card_did_render.remove(on_card_did_render)
 
 SECONDS_PER_DAY = 86400
 # An answer older than this means the reader's clock was wrong. Replaying it
@@ -276,18 +284,25 @@ class Engine:
             except DBError:
                 # Skip only for a damaged card. After a full disk, for example, the
                 # reader has to keep its answers.
-                if self._can_read(col, answer.card_id):
+                if not self._is_damaged(col, answer.card_id):
                     raise
                 log.exception("skipped: card %d is damaged; use Check Database in Anki", answer.card_id)
                 result.skipped += 1
         return replayed
 
-    def _can_read(self, col: Collection, card_id: int) -> bool:
+    def _is_damaged(self, col: Collection, card_id: int) -> bool:
         try:
-            col.get_card(CardId(card_id))
+            card = col.get_card(CardId(card_id))
+            note = col._backend.get_note(card.nid)  # card.note() needs the note type
+        except NotFoundError:
+            return True
         except DBError:
-            return False
-        return True
+            # Fails as well if the trouble is not with this card.
+            _db(col).all("select * from cards where id = ?", card_id)
+            _db(col).all("select n.* from notes n, cards c where n.id = c.nid and c.id = ?", card_id)
+            return True
+        note_type = col.models.get(NotetypeId(note.notetype_id))
+        return note_type is None or (note_type["type"] == MODEL_STD and card.ord >= len(note_type["tmpls"]))
 
     @contextmanager
     def _newer_dates_kept(self, col: Collection, card_id: int) -> Iterator[None]:
@@ -511,21 +526,22 @@ class Engine:
                 # Brings back what was buried until this day.
                 col._backend.sched_timing_today()
                 for root in roots:
-                    chosen = self._queue(col, root)
-                    if day == 0:
-                        chosen += self._later_today(col, root, {card_id for card_id, _ in chosen})
-                    for card_id, states in chosen:
-                        try:
+                    left_out = None
+                    while left_out != []:  # others can take their place
+                        chosen = self._queue(col, root)
+                        if day == 0:
+                            chosen += self._later_today(col, root, {card_id for card_id, _ in chosen})
+                        found: list[Card] = []
+                        left_out = []
+                        for card_id, states in chosen:
                             card = self._card(col, card_id, states, day, day_start, deck_index, notes)
-                        except (NotFoundError, LookupError, TypeError):
-                            log.exception("left out: card %d has no note, note type or template", card_id)
-                            continue
-                        if not (card.question and card.answer):
-                            log.warning("left out: card %d has a side without text, or LaTeX", card_id)
-                        elif text_fits(card):
-                            cards.append(card)
-                        else:
-                            log.warning("left out: card %d has too much text", card_id)
+                            if card is None:
+                                left_out.append(CardId(card_id))
+                            else:
+                                found.append(card)
+                        if left_out:
+                            col.sched.suspend_cards(left_out)
+                    cards += found
                     # Out of the way, so that the next day brings the next cards.
                     if chosen:
                         col.sched.suspend_cards([CardId(card_id) for card_id, _ in chosen])
@@ -573,10 +589,17 @@ class Engine:
         day_start: int,
         deck_index: dict[int, int],
         notes: dict[int, int],
-    ) -> Card:
+    ) -> Card | None:
+        """None, and a line in the log, if the reader cannot show it."""
+        if self._is_damaged(col, card_id):
+            log.warning("left out: card %d is damaged; use Check Database in Anki", card_id)
+            return None
         card = col.get_card(CardId(card_id))
         content = self._content(card)
-        return Card(
+        if not (content.question and content.answer) or _LATEX.search(content.question + content.answer):
+            log.warning("left out: card %d has a side without text, or LaTeX", card_id)
+            return None
+        shown = Card(
             card_id=card_id,
             deck=deck_index[card.did],
             day=day,
@@ -596,14 +619,15 @@ class Engine:
             flagged=card.user_flag() != 0,
             marked=card.note().has_tag(MARKED_TAG),
         )
+        if not text_fits(shown):
+            log.warning("left out: card %d has too much text", card_id)
+            return None
+        return shown
 
     def _content(self, card: AnkiCard) -> Content:
         note_type, template = str(card.note_type()["name"]), str(card.template()["name"])
         layout = self._config.layouts.get((note_type, template))
         if layout is None:
-            # Anki needs its finished images, which are not synced to here.
-            if any(_LATEX.search(text) for text in card.note().fields):
-                return Content(question="", answer="")
             output = card.render_output()
             return render_templates(output.question_text, self._with_typed_answer(card, output.answer_text))
         fields = dict(card.note().items())

@@ -83,6 +83,11 @@ def load_config(path: Path, env: Mapping[str, str] = os.environ) -> Config:
 
 def _layout(data: Mapping[str, Any], hints: Mapping[str, Any]) -> CardLayout:
     has_hint = "initials" in data
+    if has_hint:
+        if not isinstance(data["initials"], str):
+            raise TypeError("initials must be the name of a field")
+        if not all(isinstance(value, int) for value in hints[data["hint"]].values()):
+            raise TypeError("the days of a hint must be whole numbers")
     return CardLayout(
         question=_strings(data, "question"),
         answer=_strings(data, "answer"),

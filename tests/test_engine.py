@@ -861,8 +861,9 @@ def test_a_database_error_with_a_good_card_keeps_the_answers(desktop, make_engin
         raise DBError("made up", None, None, None)
 
     monkeypatch.setattr(Engine, "_answer", fail)
+    given = [answer(card, 3, time.time() - 60)]
     with pytest.raises(DBError):
-        make_engine().replay_answers([answer(card, 3, time.time() - 60)])
+        make_engine().replay_answers(given)
 
 
 @pytest.mark.parametrize(
@@ -886,6 +887,38 @@ def test_cards_that_need_pictures_are_left_out(desktop, make_engine):
     card = desktop.add("good")
     desktop.sync(upload=True)
     assert {c["id"] for c in read_cards(make_engine().build_cards())[1]} == {card}
+
+
+def test_other_cards_take_the_place_of_the_left_out_ones(desktop, make_engine):
+    set_limits(desktop, 2)
+    for i in range(6):
+        desktop.add(f"<img src={i}.png>")
+    good = [desktop.add(front) for front in "abc"]
+    desktop.sync(upload=True)
+    _, cards = read_cards(make_engine().build_cards())
+    assert [(c["id"], c["day"]) for c in cards] == [(good[0], 0), (good[1], 0), (good[2], 1)]
+
+
+def test_latex_that_is_not_shown_does_not_matter(desktop, make_engine):
+    model = desktop.col.models.by_name("Basic")
+    desktop.col.models.add_field(model, desktop.col.models.new_field("Source"))
+    desktop.col.models.update_dict(model)
+    card = desktop.add("a")
+    note = desktop.col.get_card(card).note()
+    note["Source"] = "[latex]x[/latex]"
+    desktop.col.update_note(note)
+    desktop.sync(upload=True)
+    assert len(read_cards(make_engine().build_cards())[1]) == 1
+
+
+def test_a_damaged_note_is_left_out(desktop, make_engine):
+    lost, card = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
+    desktop.col.db.execute("update notes set mod = 'x' where id = (select nid from cards where id = ?)", lost)
+    desktop.sync(upload=True)
+    assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [card]
+    given = [answer(lost, f.RECORD_MARK_NOTE, just_now(desktop)), answer(card, 3, just_now(desktop))]
+    result = make_engine().replay_answers(given)
+    assert (result["skipped"], result["replayed"]) == (1, 1)
 
 
 def test_a_record_that_is_twice_in_a_log_counts_once(desktop, make_engine):
