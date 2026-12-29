@@ -579,7 +579,8 @@ def test_custom_study_raises_the_first_days_limit(desktop, make_engine):
     desktop.sync(upload=True)
     decks, cards = read_cards(make_engine(decks=("Memory::Verses",)).build_cards())
     assert sum(c["day"] == 0 for c in cards) == 7
-    assert [deck[2:] for deck in decks] == [(2, 200, 7, 203)]
+    # The more new cards may take, the more reviews there may be in all.
+    assert [deck[2:] for deck in decks] == [(2, 200, 7, 208)]
 
 
 def test_flags_and_marks_go_both_ways(desktop, make_engine):
@@ -1123,6 +1124,63 @@ def test_one_overlong_card_does_not_stop_the_rest(desktop, make_engine):
     desktop.add("long", "word " * 4000)
     desktop.sync(upload=True)
     assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [good]
+
+
+def reader_counts(decks, cards, root):
+    """New cards and reviews of today in a deck, counted as StudyQueue::survey() in crosspoint-reader does."""
+    used = [[0, 0] for _ in decks]
+    counts = [0, 0]
+    for fresh in (False, True):
+        for card in cards:
+            above = [card["deck"]]
+            while above[-1] != root and decks[above[-1]][1] != 0xFFFF:
+                above.append(decks[above[-1]][1])
+            if card["day"] > 0 or card["due_at"] or (card["kind"] == f.KIND_NEW) != fresh or above[-1] != root:
+                continue
+            if any((fresh and used[d][0] >= decks[d][4]) or sum(used[d]) >= decks[d][5] for d in above):
+                continue
+            for deck in above:
+                used[deck][0 if fresh else 1] += 1
+            counts[0 if fresh else 1] += 1
+    return tuple(counts)
+
+
+def assert_counts_match(desktop, make_engine):
+    decks, cards = read_cards(make_engine().build_cards())
+    desktop.sync()
+    expected = {}
+
+    def walk(node):
+        expected[node.name] = (node.new_count, node.review_count)
+        for child in node.children:
+            walk(child)
+
+    walk(desktop.col.sched.deck_due_tree())
+    assert {deck[0]: reader_counts(decks, cards, i) for i, deck in enumerate(decks)} == {
+        deck[0]: expected[deck[0]] for deck in decks
+    }
+    return expected
+
+
+def test_every_deck_has_as_many_cards_as_in_anki(desktop, make_engine, clock):
+    set_limits(desktop, 2, reviews=5)
+    names = ["Memory::Catechism", "Memory::Verses", "Memory::Verses::Psalms"]
+    reviews = {name: [desktop.add(f"r{name}{i}", deck=name, days_ago=9) for i in range(6)] for name in names}
+    with clock.at(time.time() - DAY):
+        desktop.col.sched.set_due_date([card for cards in reviews.values() for card in cards], "0")
+    for name in names:
+        for i in range(3):
+            desktop.add(f"n{name}{i}", deck=name)
+    desktop.sync(upload=True)
+    counts = assert_counts_match(desktop, make_engine)
+    assert counts["Memory"] == counts["Verses"] == counts["Psalms"] == (0, 5)
+
+    # What was studied today is off the limits of a deck and the ones above it.
+    at = just_now(desktop)
+    make_engine().replay_answers([answer(card, 3, at + i / 100) for i, card in enumerate(reviews[names[2]][:2])])
+    desktop.sync()
+    counts = assert_counts_match(desktop, make_engine)
+    assert (counts["Memory"][1], counts["Catechism"][1], counts["Psalms"][1]) == (3, 5, 3)
 
 
 def test_a_higher_limit_for_today_reaches_the_reader(desktop, make_engine):

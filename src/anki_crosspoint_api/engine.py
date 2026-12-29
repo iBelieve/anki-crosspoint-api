@@ -9,7 +9,7 @@ import re
 import secrets
 import shutil
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Container, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -294,6 +294,9 @@ class Engine:
         try:
             col.get_card(CardId(card_id))
         except DBError:
+            # Fails as well if the trouble is not with this card.
+            _db(col).all("select * from cards where id = ?", card_id)
+            log.warning("card %d is damaged; use Check Database in Anki", card_id)
             return False
         return True
 
@@ -553,17 +556,25 @@ class Engine:
             with self._clock.at(now if day == 0 else noon):
                 # Brings back what was buried until this day.
                 col._backend.sched_timing_today()
+                chosen: dict[int, SchedulingStates] = {}
                 for root in roots:
-                    chosen = self._queue(col, root)
+                    chosen |= self._queue(col, root)
                     if day == 0:
-                        chosen += self._later_today(col, root, {card_id for card_id, _ in chosen})
-                    cards += [
-                        self._card(col, card_id, states, day, day_start, deck_index, notes)
-                        for card_id, states in chosen
-                    ]
-                    # Out of the way, so that the next day brings the next cards.
-                    if chosen:
-                        col.sched.suspend_cards([CardId(card_id) for card_id, _ in chosen])
+                        chosen |= self._later_today(col, root, chosen)
+                # A deck opened on its own has its own limits, so it can show cards that
+                # the deck above it has no room for. They come last, so that the reader
+                # does not count them for that one.
+                for deck_id in deck_index:
+                    if deck_id not in roots:
+                        for card_id, states in self._queue(col, DeckId(deck_id)).items():
+                            chosen.setdefault(card_id, states)
+                cards += [
+                    self._card(col, card_id, states, day, day_start, deck_index, notes)
+                    for card_id, states in chosen.items()
+                ]
+                # Out of the way, so that the next day brings the next cards.
+                if chosen:
+                    col.sched.suspend_cards([CardId(card_id) for card_id in chosen])
         if len(cards) > MAX_CARDS:
             log.warning("leaving out %d cards over the limit", len(cards) - MAX_CARDS)
         log.info("card file: %d cards", len(cards))
@@ -584,12 +595,12 @@ class Engine:
             cards=cards,
         )
 
-    def _queue(self, col: Collection, root: DeckId) -> list[tuple[int, SchedulingStates]]:
+    def _queue(self, col: Collection, root: DeckId) -> dict[int, SchedulingStates]:
         """What Anki would show now, in Anki's order and within its limits."""
         col.decks.set_current(root)
         assert isinstance(col.sched, Scheduler)
         queued = col.sched.get_queued_cards(fetch_limit=MAX_CARDS)
-        return [(q.card.id, q.states) for q in queued.cards]
+        return {q.card.id: q.states for q in queued.cards}
 
     def _delete_unusable_cards(self, col: Collection, roots: Sequence[DeckId]) -> None:
         """Takes the cards that the reader cannot show out of this copy, before Anki
@@ -621,13 +632,13 @@ class Engine:
             return "LaTeX"
         return None if text_fits(content) else "too much text"
 
-    def _later_today(self, col: Collection, root: DeckId, seen: set[int]) -> list[tuple[int, SchedulingStates]]:
+    def _later_today(self, col: Collection, root: DeckId, seen: Container[int]) -> dict[int, SchedulingStates]:
         """Learning cards due later today, which Anki's queue leaves out until then."""
         ids = _db(col).list(
             f"select id from cards where queue = {QUEUE_TYPE_LRN} "
             f"and did in {_id_list(col.decks.deck_and_child_ids(root))} order by due"
         )
-        return [(i, col._backend.get_scheduling_states(i)) for i in ids if i not in seen]
+        return {i: col._backend.get_scheduling_states(i) for i in ids if i not in seen}
 
     def _card(
         self,
@@ -717,20 +728,23 @@ class Engine:
         limits = current.limits
         new = limits.new if limits.HasField("new") else config.new_per_day
         reviews = limits.review if limits.HasField("review") else config.reviews_per_day
-        # Custom Study raises today's limits by lowering the counts below zero.
+        new_first_day = limits.new_today if limits.new_today_active else new
+        reviews_first_day = limits.review_today if limits.review_today_active else reviews
+        # Less what was studied today. Custom Study raises the limits by lowering
+        # these counts below zero.
         today = col._backend.sched_timing_today().days_elapsed
         deck = col.decks.get(deck_id)
         assert deck is not None
-        extra_new, extra_reviews = (
-            max(0, -done) if counted_on == today else 0 for counted_on, done in (deck["newToday"], deck["revToday"])
-        )
+        done_new, done_reviews = (count if day == today else 0 for day, count in (deck["newToday"], deck["revToday"]))
+        if not col.get_config("newCardsIgnoreReviewLimit", False):
+            done_reviews += done_new
         return Deck(
             name=name.rsplit("::", 1)[-1],
             parent=parent,
             new_per_day=new,
             reviews_per_day=reviews,
-            new_first_day=(limits.new_today if limits.new_today_active else new) + extra_new,
-            reviews_first_day=(limits.review_today if limits.review_today_active else reviews) + extra_reviews,
+            new_first_day=max(0, new_first_day - done_new),
+            reviews_first_day=max(0, reviews_first_day - done_reviews),
             learn_steps=[round(minutes * 60) for minutes in config.learn_steps],
             relearn_steps=[round(minutes * 60) for minutes in config.relearn_steps],
         )
