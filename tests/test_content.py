@@ -81,9 +81,19 @@ def test_layout_drops_lines_without_content():
     layout = CardLayout(("Where?", "{A}"), ("<b>{Topic}</b>", "{A} ({B})", "{Notes}"))
     fields = {"A": "x", "B": "", "Topic": "&nbsp;", "Notes": "n<br>m"}
     content = render_layout(layout, fields, 0)
-    assert content.question == "Where?<br/>x"
-    assert content.answer == "x ()<br/>n<br/>m"
+    assert content.question == "Where?</p><p>x"
+    assert content.answer == "x ()</p><p>n<br/>m"
     assert content.hint == ""
+
+
+def test_a_field_ends_before_the_text_after_it():
+    layout = CardLayout(("{Name}<br><i>{Number}</i>",), ("{Name} ({Number})",))
+    for name in ("<b>N &lt; M</b>", "<div>N &lt; M</div>", "N &lt; M<br>", "<b>N &lt; M<div><br></div>"):
+        content = render_layout(layout, {"Name": name, "Number": "1"}, 0)
+        shown = "<b>N &lt; M</b>" if name.startswith("<b>") else "N &lt; M"
+        assert (content.question, content.answer) == (f"{shown}<br/><i>1</i>", f"{shown} (1)")
+    assert render_layout(layout, {"Name": "N", "Number": ""}, 0).question == "N"
+    assert render_layout(layout, {"Name": "", "Number": "1"}, 0).question == "<i>1</i>"
 
 
 def test_templates_split_at_the_answer_mark():

@@ -27,8 +27,9 @@ button_until = 20
 [hints.always]
 full_until = 100000
 
-# How to build a card from its note's fields. A line is left out when all its
-# fields are empty. Note types not listed here use their Anki template, without
+# How to build a card from its note's fields. Each text in the lists is a
+# paragraph, with a little space above it; it is left out when all its fields are
+# empty. Note types not listed here use their Anki template, without
 # its scripts; that is enough for plain front-and-back cards.
 
 [[layouts]]
@@ -64,7 +65,7 @@ hint = "sorted"
 [[layouts]]
 note_type = "Hymn Verse"
 template = "Card 1"
-question = ["{Hymn Name and Stanza}", "<i>{Hymnal and Hymn Number}</i>"]
+question = ["{Hymn Name and Stanza}<br><i>{Hymnal and Hymn Number}</i>"]
 answer = ["{Text}"]
 initials = "Text"
 hint = "always"
