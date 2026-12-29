@@ -3,7 +3,6 @@
 Runs in a worker process of its own, because it changes the process's clock.
 """
 
-import json
 import logging
 import os
 import re
@@ -150,7 +149,6 @@ class Engine:
         if not marker.exists() or marker.read_text() != account:
             for old in self._data_dir.glob("collection.anki2*"):
                 old.unlink()
-            self._forget_records()
             marker.write_text(account)
         with self._open(self._path) as col:
             yield col
@@ -166,9 +164,9 @@ class Engine:
             raise EngineError("the sync server has no collection; sync Anki with it first")
         if required not in _SYNCED:
             log.info("downloading the whole collection")
-            # It may lack what was done here before. If the reader sends that again,
-            # doing it twice is better than losing it.
-            self._forget_records()
+            # It may lack what was done here before. The list of finished records goes
+            # with the old one: if the reader sends one again, doing it twice is better
+            # than losing it.
             # This drops local changes, but only answers the reader still has.
             col.close_for_full_sync()
             try:
@@ -185,8 +183,8 @@ class Engine:
         result = ReplayResult()
         now = time.time()
         today = col._backend.sched_timing_today().next_day_at - SECONDS_PER_DAY
-        pending = []
-        done = set(self._done_records())
+        pending, keys = [], []
+        done = self._done_records(col)
         newest: dict[int, int] = {}
         for given in answers:
             # The log is in the order of the answers. If the reader's clock was set
@@ -208,14 +206,15 @@ class Engine:
                 result.outdated += 1  # burying ends with the day it was done on
             else:
                 pending.append(answer)
+                keys.append(_record_key(given))
                 newest[note_id] = answered_at_ms
         if pending:
-            self._replay_on_a_copy(col, sorted(pending, key=lambda a: a.answered_at_ms), result)
-        # Before the sync: the server may take the changes although its reply is lost.
-        self._remember(answers)
+            self._replay_on_a_copy(col, sorted(pending, key=lambda a: a.answered_at_ms), keys, result)
         return result
 
-    def _replay_on_a_copy(self, col: Collection, pending: Sequence[Answer], result: ReplayResult) -> None:
+    def _replay_on_a_copy(
+        self, col: Collection, pending: Sequence[Answer], keys: Sequence[str], result: ReplayResult
+    ) -> None:
         backups = self._data_dir / "backups"
         backups.mkdir(exist_ok=True)
         col.create_backup(backup_folder=str(backups), force=True, wait_for_completion=True)
@@ -226,6 +225,7 @@ class Engine:
             with self._copy() as copy:
                 with self._open(copy) as work:
                     self._replay_pending(work, pending, result)
+                    self._remember(work, keys)
                 _move_safely(copy, self._path)
         finally:
             col.reopen()
@@ -360,9 +360,11 @@ class Engine:
     def _reviewed_since(self, col: Collection, card_id: int, at_ms: int) -> bool:
         # RESCHED is a manual due date or reset. Rescheduling by FSRS has its own
         # type and does not count: nobody looked at the card. Neither does cramming
-        # in a filtered deck that leaves the schedule alone; it has no factor.
+        # in a filtered deck that leaves the schedule alone; it has no factor. Neither
+        # do the reviews that this replay added (usn -1, as everything else is synced):
+        # they come in order, but the id of an earlier one can have been shifted.
         newer = _db(col).scalar(
-            f"select 1 from revlog where cid = ? and id > ? "
+            f"select 1 from revlog where cid = ? and id > ? and usn != -1 "
             f"and (type = {REVLOG_RESCHED} or (ease > 0 and not (type = {REVLOG_CRAM} and factor = 0)))",
             card_id,
             at_ms,
@@ -425,32 +427,25 @@ class Engine:
 
     # What was done for the reader's records, so that sending a log again changes
     # nothing. Answers can also be found in Anki's history, but not actions, nor an
-    # answer whose time had to be changed.
+    # answer whose time had to be changed. The list is a table of its own in the
+    # collection file, so both always change together. Anki does not sync it.
 
-    def _done_records(self) -> list[str]:
-        path = self._data_dir / "records.json"
-        try:
-            return [str(key) for key in json.loads(path.read_text())]
-        except FileNotFoundError:
-            return []
-        except ValueError:
-            log.warning("%s is damaged; starting a new one", path)  # must not block every sync
-            return []
+    def _done_records(self, col: Collection) -> set[str]:
+        _db(col).execute("create table if not exists crosspoint_done (record text not null unique)")
+        return set(_db(col).list("select record from crosspoint_done"))
 
-    def _remember(self, answers: Sequence[Answer]) -> None:
-        old = self._done_records()
-        done = list(dict.fromkeys([*old, *map(_record_key, answers)]))
-        if len(done) == len(old):
-            return
-        new = self._data_dir / "records.json.new"
-        new.write_text(json.dumps(done[-KEPT_RECORDS:]))
-        _move_safely(new, self._data_dir / "records.json")
-
-    def _forget_records(self) -> None:
-        (self._data_dir / "records.json").unlink(missing_ok=True)
+    def _remember(self, col: Collection, keys: Sequence[str]) -> None:
+        _db(col).executemany("insert or ignore into crosspoint_done values (?)", [(key,) for key in keys])
+        _db(col).execute(
+            "delete from crosspoint_done where rowid <= (select max(rowid) from crosspoint_done) - ?", KEPT_RECORDS
+        )
 
     def _taken(self, col: Collection, answer: Answer) -> int:
-        return min(answer.taken_ms, col.get_card(CardId(answer.card_id)).time_limit())
+        card = col.get_card(CardId(answer.card_id))
+        # A card can be left in a deck that another device deleted.
+        if col.decks.get(card.current_deck_id(), default=False) is None:
+            return answer.taken_ms
+        return min(answer.taken_ms, card.time_limit())
 
     def _add_to_history(self, col: Collection, answer: Answer) -> None:
         """Adds the review without touching the card's schedule."""

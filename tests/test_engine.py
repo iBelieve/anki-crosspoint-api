@@ -1,5 +1,6 @@
 """The engine against the real Anki backend and sync server, with made-up cards."""
 
+import os
 import struct
 import time
 
@@ -723,12 +724,75 @@ def test_a_deck_with_missing_options_uses_the_defaults(desktop, make_engine):
     assert len(read_cards(make_engine().build_cards())[1]) == 1
 
 
-def test_a_damaged_list_of_actions_does_not_stop_syncing(desktop, make_engine, tmp_path):
-    card = desktop.add("a", days_ago=3)
+def test_a_fast_clock_with_answers_to_several_cards(desktop, make_engine):
+    x, y, z = (desktop.add(front, days_ago=3) for front in "xyz")
     desktop.sync(upload=True)
+    now = time.time()
+    given = [answer(y, 3, now + 200), answer(z, 3, now + 201), answer(x, 1, now + 202), answer(x, 3, now + 203)]
+    given.append(answer(x, f.RECORD_BURY_CARD, now + 204))
+    result = make_engine().replay_answers(given)
+    assert (result["replayed"], result["actions"], result["history_only"]) == (4, 1, 0)
+    desktop.sync()
+    assert [entry[1] for entry in desktop.history(x)] == [1, 3]
+    assert desktop.schedule(x)[1] == -3
+
+
+def test_an_answer_from_over_a_week_ago_leaves_buried_cards(desktop, make_engine):
+    buried, card, other = (desktop.add(front, days_ago=20) for front in "bco")
+    desktop.col.db.execute("update col set crt = crt - ?", 100 * DAY)
+    desktop.col.close()
+    desktop.col.reopen()
+    desktop.col._backend.sched_timing_today()  # Anki notices the day before the burying
+    assert desktop.col.get_config("lastUnburied") >= 100
+    desktop.col.sched.bury_cards([buried])
+    before = desktop.schedule(buried)
+    desktop.sync(upload=True)
+    result = make_engine().replay_answers(
+        [answer(card, 3, time.time() - 9 * DAY), answer(other, f.RECORD_BURY_CARD, just_now(desktop))]
+    )
+    assert (result["replayed"], result["actions"]) == (1, 1)
     make_engine().build_cards()
-    (tmp_path / "data/records.json").write_text("")
-    assert make_engine().replay_answers([answer(card, f.RECORD_FLAG_CARD, time.time())])["actions"] == 1
+    desktop.sync()
+    desktop.col.sched.get_queued_cards()
+    assert desktop.schedule(buried) == before
+    assert desktop.schedule(other)[1] == -3
+
+
+def test_a_stop_right_after_the_replay_does_not_repeat_anything(desktop, make_engine, monkeypatch):
+    card, suspended = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
+    desktop.sync(upload=True)
+    now = time.time()
+    given = [answer(card, 3, now + 200), answer(suspended, f.RECORD_SUSPEND_CARD, now)]
+    engine = make_engine()
+    move = os.replace
+
+    def stop_after_the_move(new, path):
+        move(new, path)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", stop_after_the_move)
+        with pytest.raises(KeyboardInterrupt):
+            engine.replay_answers(given)
+    assert make_engine().replay_answers(given)["already_recorded"] == 2
+    desktop.sync()
+    assert len(desktop.history(card)) == 1
+
+
+@pytest.mark.parametrize("suspended", [True, False])
+def test_a_card_without_a_deck_does_not_block_the_others(desktop, make_engine, suspended):
+    lost, card = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
+    if suspended:
+        desktop.col.sched.suspend_cards([lost])
+    desktop.col.db.execute("update cards set did = 12345, usn = -1 where id = ?", lost)
+    desktop.sync(upload=True)
+    now = time.time()
+    result = make_engine().replay_answers([answer(lost, 3, now - 60), answer(card, 3, now - 30)])
+    assert sum(result.values()) == 2 and result["replayed"] >= 1
+    desktop.sync()
+    assert len(desktop.history(card)) == 1
+    if suspended:
+        assert len(desktop.history(lost)) == 1
 
 
 def test_actions_are_done_again_on_a_replaced_collection(desktop, make_engine):
@@ -751,8 +815,7 @@ def test_actions_are_done_again_for_another_sync_account(desktop, make_engine, t
     given = [answer(card, f.RECORD_SUSPEND_CARD, just_now(desktop))]
     make_engine().replay_answers(given)
     (tmp_path / "data/sync-account").write_text("another")
-    make_engine().build_cards()
-    assert not (tmp_path / "data/records.json").exists()
+    assert make_engine().replay_answers(given)["actions"] == 1
 
 
 def bury_siblings(desktop):
