@@ -22,8 +22,11 @@ described in crosspoint-reader's
 - Burying, suspending, flagging (in red) and marking on the reader do the same in
   Anki, once each. Burying ends with the day it was done on, as in Anki, and is
   dropped if the card was reviewed in Anki after it.
-- Answers for deleted cards or over a year old are skipped and logged. One dated in
-  the future, by a fast clock, counts as given now.
+- Answers for deleted or damaged cards, over a year old, or refused by Anki are
+  skipped and logged. The reader deletes its copy, so they stay only in
+  `/data/answers`. One dated in the future, by a fast clock, counts as given now.
+- Cards with a side that has no text (only a picture) or with LaTeX are left out of
+  the card file and logged, and so are damaged ones.
 - The service never does a full upload. If the sync server asks for one, the
   sync fails.
 

@@ -6,7 +6,7 @@ import time
 
 import pytest
 from anki.collection import Collection
-from anki.errors import InvalidInput
+from anki.errors import DBError, InvalidInput
 from anki.sync_pb2 import SyncCollectionResponse
 from conftest import PASSWORD, USER
 
@@ -839,6 +839,82 @@ def test_a_card_without_a_note_is_left_out(desktop, make_engine):
     assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [card]
 
 
+@pytest.mark.parametrize("column", ["ivl = -5", "lapses = -1"])
+def test_a_damaged_card_does_not_stop_answers_to_others(desktop, make_engine, column):
+    damaged, card = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
+    desktop.col.decks.set_current(desktop.col.decks.id("Memory::Verses"))
+    desktop.col.db.execute(f"update cards set {column} where id = ?", damaged)
+    desktop.sync(upload=True)
+    now = time.time()
+    given = [answer(damaged, 3, now - 60), answer(card, 3, now - 30)]
+    result = make_engine().replay_answers(given)
+    assert (result["skipped"], result["replayed"]) == (1, 1)
+    with pytest.raises(EngineError, match="Check Database"):
+        make_engine().build_cards()
+
+
+def test_a_database_error_with_a_good_card_keeps_the_answers(desktop, make_engine, monkeypatch):
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+
+    def fail(*args):
+        raise DBError("made up", None, None, None)
+
+    monkeypatch.setattr(Engine, "_answer", fail)
+    with pytest.raises(DBError):
+        make_engine().replay_answers([answer(card, 3, time.time() - 60)])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "update cards set ord = 7 where id = ?",
+        "update notes set mid = 5 where id = (select nid from cards where id = ?)",
+    ],
+)
+def test_a_card_without_a_template_is_left_out(desktop, make_engine, change):
+    lost, card = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
+    desktop.col.db.execute(change, lost)
+    desktop.sync(upload=True)
+    assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [card]
+
+
+def test_cards_that_need_pictures_are_left_out(desktop, make_engine):
+    desktop.add("<img src=a.png>")
+    desktop.add("q", back="<img src=a.png>")
+    desktop.add("area", back="[latex]$r^2$[/latex] (circle)")
+    card = desktop.add("good")
+    desktop.sync(upload=True)
+    assert {c["id"] for c in read_cards(make_engine().build_cards())[1]} == {card}
+
+
+def test_a_record_that_is_twice_in_a_log_counts_once(desktop, make_engine):
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    now = time.time()
+    given = [answer(card, 1, now - 60), answer(card, 3, now - 30), answer(card, 1, now - 60)]
+    result = make_engine().replay_answers(given)
+    assert (result["replayed"], result["already_recorded"]) == (2, 1)
+
+
+def test_a_filtered_deck_cannot_be_sent(desktop, make_engine):
+    desktop.add("a")
+    desktop.col.decks.new_filtered("Cram")
+    desktop.sync(upload=True)
+    with pytest.raises(EngineError, match="filtered"):
+        make_engine(decks=("Cram",)).build_cards()
+
+
+def test_only_decks_with_cards_count_for_the_limit(desktop, make_engine):
+    for i in range(70):
+        desktop.col.decks.id(f"Memory::{i:02}::Empty")
+    card = desktop.add("a", deck="Memory::50::Used")
+    desktop.sync(upload=True)
+    decks, cards = read_cards(make_engine().build_cards())
+    assert [(name, parent) for name, parent, *_ in decks] == [("Memory", 0xFFFF), ("50", 0), ("Used", 1)]
+    assert [(c["id"], c["deck"]) for c in cards] == [(card, 2)]
+
+
 def test_actions_are_done_again_on_a_replaced_collection(desktop, make_engine):
     card = desktop.add("a", days_ago=3)
     desktop.sync(upload=True)
@@ -1025,8 +1101,8 @@ def test_buttons_match_what_the_replay_does(desktop, make_engine):
     desktop.sync(upload=True)
     _, listed = read_cards(make_engine().build_cards())
     listed = {c["id"]: c for c in listed}
-    now = time.time()
-    make_engine().replay_answers([answer(c, 1 + i % 4, now - 60 + i) for i, c in enumerate(cards)])
+    now = just_now(desktop)
+    make_engine().replay_answers([answer(c, 1 + i % 4, now + i / 100) for i, c in enumerate(cards)])
     desktop.sync()
     for i, card in enumerate(cards):
         interval = desktop.history(card)[-1][2]
@@ -1038,6 +1114,8 @@ def test_buttons_match_what_the_replay_does(desktop, make_engine):
 def test_learning_cards_due_later_today_are_included(desktop, make_engine):
     card = desktop.add("n", days_ago=1)
     now = time.time()
+    if now + 900 > day_start(desktop) + DAY:
+        pytest.skip("the day ends before the card is due")
     desktop.answer(card, 1, now - 5)
     desktop.answer(card, 3, now)
     desktop.sync(upload=True)

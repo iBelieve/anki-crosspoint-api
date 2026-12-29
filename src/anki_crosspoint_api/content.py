@@ -43,7 +43,7 @@ _MEDIA = re.compile(r"\[sound:[^\]]*\]|\[\[type:[^\]]*\]\]|\[anki:[^\]]*\]")
 # Soft hyphens, zero-width characters and direction marks.
 _INVISIBLE = re.compile("[\u00ad\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]")
 # The reader's built-in fonts have no small capitals, as in "Lᴏʀᴅ".
-_SMALL_CAPITALS = str.maketrans("ᴀʙᴄᴅᴇɢʜɪᴊᴋʟᴍɴᴏᴘʀᴛᴜᴠᴡʏᴢ", "ABCDEGHIJKLMNOPRTUVWYZ")
+_SMALL_CAPITALS = str.maketrans("ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘꞯʀꜱᴛᴜᴠᴡʏᴢ", "ABCDEFGHIJKLMNOPQRSTUVWYZ")
 _FIELD = re.compile(r"\{([^{}]+)\}")
 
 _WORD = re.compile(r"\b(\w)[\w'’-]*")

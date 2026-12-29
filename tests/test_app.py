@@ -59,15 +59,24 @@ def test_refuses_what_is_not_an_answer_log(client, tmp_path):
     assert not (tmp_path / "data/answers").exists()
 
 
-def test_a_failed_sync_is_not_confirmed(client):
+def test_a_failed_sync_is_not_confirmed(client, tmp_path):
     # The server has no collection, so the worker gives up.
     log = f.write_answer_log([answer(1, 3, time.time())])
-    assert client.post("/api/v1/answers", headers=AUTH, data=log).status_code == 502
+    for _ in range(2):
+        assert client.post("/api/v1/answers", headers=AUTH, data=log).status_code == 502
+    assert len(list((tmp_path / "data/answers").iterdir())) == 1  # the same log is kept once
 
 
 def test_refuses_to_start_with_a_weak_token(tmp_path):
     with pytest.raises(ConfigError):
         create_app(tmp_path, Path("config.toml"), SHIM, "short")
+
+
+def test_a_string_is_not_a_list(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('decks = "Bible"')
+    with pytest.raises(ConfigError, match="list of strings"):
+        load_config(path)
 
 
 def test_the_shipped_config_is_valid():

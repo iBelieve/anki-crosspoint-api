@@ -33,7 +33,7 @@ from anki.consts import (
 )
 from anki.dbproxy import DBProxy
 from anki.decks import DeckDict, DeckId
-from anki.errors import InvalidInput, NotFoundError
+from anki.errors import DBError, InvalidInput, NotFoundError
 from anki.scheduler.v3 import Scheduler
 from anki.scheduler_pb2 import CardAnswer, SchedulingState, SchedulingStates
 from anki.sync_pb2 import SyncCollectionResponse
@@ -72,6 +72,7 @@ MAX_ID_SHIFT_MS = 500
 KEPT_RECORDS = 100_000  # several of the longest logs that app.py accepts
 RED_FLAG = 1
 MARKED_TAG = "marked"  # what Anki's "Mark Note" adds
+_LATEX = re.compile(r"\[(?:latex|\$\$?)\]", re.IGNORECASE)
 _TYPED_ANSWER = re.compile(r"\[\[type:(?:nc:)?(cloze:)?([^\]]+)\]\]")
 
 
@@ -86,7 +87,7 @@ class ReplayResult:
     history_only: int = 0  # reviewed again in Anki since, or suspended
     outdated: int = 0  # buried on an earlier day, or reviewed in Anki since
     actions: int = 0  # buried, suspended, flagged or marked on the reader
-    skipped: int = 0  # the card is gone, or the time cannot be right
+    skipped: int = 0  # the card is gone, the time cannot be right, or Anki refused it
 
 
 class Engine:
@@ -207,6 +208,7 @@ class Engine:
             else:
                 pending[answer] = _record_key(given)
                 newest[note_id] = answered_at_ms
+            done.add(_record_key(given))  # a damaged log can have it twice
         if pending:
             self._replay_on_a_copy(col, pending, result)
         return result
@@ -271,7 +273,21 @@ class Engine:
                 # Trying again would fail again and block every later answer.
                 log.exception("skipped: card %d answered at %d", answer.card_id, answer.answered_at_ms)
                 result.skipped += 1
+            except DBError:
+                # Skip only for a damaged card. After a full disk, for example, the
+                # reader has to keep its answers.
+                if self._can_read(col, answer.card_id):
+                    raise
+                log.exception("skipped: card %d is damaged; use Check Database in Anki", answer.card_id)
+                result.skipped += 1
         return replayed
+
+    def _can_read(self, col: Collection, card_id: int) -> bool:
+        try:
+            col.get_card(CardId(card_id))
+        except DBError:
+            return False
+        return True
 
     @contextmanager
     def _newer_dates_kept(self, col: Collection, card_id: int) -> Iterator[None]:
@@ -283,10 +299,12 @@ class Engine:
             "notes": _db(col).all("select id, mod from notes where id = ?", note_id),
             "cards": _db(col).all("select id, mod from cards where nid = ?", note_id),
         }
-        yield
-        for table, rows in dates.items():
-            for row_id, mod in rows:
-                _db(col).execute(f"update {table} set mod = ? where id = ? and mod < ?", mod, row_id, mod)
+        try:
+            yield
+        finally:
+            for table, rows in dates.items():
+                for row_id, mod in rows:
+                    _db(col).execute(f"update {table} set mod = ? where id = ? and mod < ?", mod, row_id, mod)
 
     @contextmanager
     def _todays_state_kept(self, col: Collection) -> Iterator[None]:
@@ -383,7 +401,7 @@ class Engine:
             assert isinstance(col.sched, Scheduler)
             try:
                 col.sched.get_queued_cards()
-            except (InvalidInput, NotFoundError):
+            except (InvalidInput, NotFoundError, DBError):
                 log.exception("no study queue: something is wrong in the deck last used in Anki")
             states = col._backend.get_scheduling_states(answer.card_id)
             _db(col).execute("update cards set id = id where 0")
@@ -499,10 +517,12 @@ class Engine:
                     for card_id, states in chosen:
                         try:
                             card = self._card(col, card_id, states, day, day_start, deck_index, notes)
-                        except NotFoundError:
-                            log.exception("left out: card %d has no note", card_id)
+                        except (NotFoundError, LookupError, TypeError):
+                            log.exception("left out: card %d has no note, note type or template", card_id)
                             continue
-                        if text_fits(card):
+                        if not (card.question and card.answer):
+                            log.warning("left out: card %d has a side without text, or LaTeX", card_id)
+                        elif text_fits(card):
                             cards.append(card)
                         else:
                             log.warning("left out: card %d has too much text", card_id)
@@ -512,6 +532,9 @@ class Engine:
         if len(cards) > MAX_CARDS:
             log.warning("leaving out %d cards over the limit", len(cards) - MAX_CARDS)
         log.info("card file: %d cards", len(cards))
+        decks, cards = _without_unused_decks(decks, cards[:MAX_CARDS])
+        if len(decks) > MAX_DECKS:
+            raise EngineError(f"{len(decks)} decks are more than the reader's {MAX_DECKS}")
         return CardFile(
             set_id=secrets.randbelow(0xFFFFFFFF) + 1,
             created_at=int(now),
@@ -520,14 +543,17 @@ class Engine:
             learn_ahead_secs=col.get_preferences().scheduling.learn_ahead_secs,
             new_ignores_review_limit=bool(col.get_config("newCardsIgnoreReviewLimit", False)),
             decks=decks,
-            cards=cards[:MAX_CARDS],
+            cards=cards,
         )
 
     def _queue(self, col: Collection, root: DeckId) -> list[tuple[int, SchedulingStates]]:
         """What Anki would show now, in Anki's order and within its limits."""
         col.decks.set_current(root)
         assert isinstance(col.sched, Scheduler)
-        queued = col.sched.get_queued_cards(fetch_limit=MAX_CARDS)
+        try:
+            queued = col.sched.get_queued_cards(fetch_limit=MAX_CARDS)
+        except DBError as error:
+            raise EngineError("Anki cannot read one of the cards; use Check Database in Anki") from error
         return [(q.card.id, q.states) for q in queued.cards]
 
     def _later_today(self, col: Collection, root: DeckId, seen: set[int]) -> list[tuple[int, SchedulingStates]]:
@@ -575,6 +601,9 @@ class Engine:
         note_type, template = str(card.note_type()["name"]), str(card.template()["name"])
         layout = self._config.layouts.get((note_type, template))
         if layout is None:
+            # Anki needs its finished images, which are not synced to here.
+            if any(_LATEX.search(text) for text in card.note().fields):
+                return Content(question="", answer="")
             output = card.render_output()
             return render_templates(output.question_text, self._with_typed_answer(card, output.answer_text))
         fields = dict(card.note().items())
@@ -597,6 +626,8 @@ class Engine:
         deck_id = col.decks.id_for_name(name)
         if deck_id is None:
             raise EngineError(f"the collection has no deck named {name!r}")
+        if col.decks.is_filtered(deck_id):
+            raise EngineError(f"{name!r} is a filtered deck; name the decks that its cards come from")
         return deck_id
 
     def _deck_table(self, col: Collection, roots: Sequence[DeckId]) -> tuple[list[Deck], dict[int, int]]:
@@ -613,8 +644,6 @@ class Engine:
                 parents = [index[p["id"]] for p in col.decks.parents(deck_id) if p["id"] in index]
                 index[deck_id] = len(decks)
                 decks.append(self._deck(col, deck_id, name, parents[-1] if parents else None))
-        if len(decks) > MAX_DECKS:
-            raise EngineError(f"{len(decks)} decks are more than the reader's {MAX_DECKS}")
         return decks, index
 
     def _deck(self, col: Collection, deck_id: DeckId, name: str, parent: int | None) -> Deck:
@@ -650,6 +679,19 @@ _SYNCED = (SyncCollectionResponse.NO_CHANGES, SyncCollectionResponse.NORMAL_SYNC
 
 def _record_key(answer: Answer) -> str:
     return f"{answer.card_id} {answer.answered_at_ms} {answer.rating}"
+
+
+def _without_unused_decks(decks: Sequence[Deck], cards: Sequence[Card]) -> tuple[list[Deck], list[Card]]:
+    """Keeps the decks that have cards, and the decks above them for their limits."""
+    used: set[int] = set()
+    for number in {card.deck for card in cards}:
+        above: int | None = number
+        while above is not None:
+            used.add(above)
+            above = decks[above].parent
+    renumbered = {old: new for new, old in enumerate(sorted(used))}
+    kept = [replace(decks[old], parent=renumbered.get(decks[old].parent)) for old in renumbered]  # type: ignore[arg-type]
+    return kept, [replace(card, deck=renumbered[card.deck]) for card in cards]
 
 
 def _move_safely(new: Path, path: Path) -> None:

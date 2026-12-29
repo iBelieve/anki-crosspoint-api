@@ -30,6 +30,9 @@ from anki.collection import Collection
 
 from anki_crosspoint_api.formats import Answer, write_answer_log
 
+os.environ["TZ"] = "America/Chicago"  # one time zone for both sides
+time.tzset()
+
 src = pathlib.Path(sys.argv[1])
 R = pathlib.Path(__file__).resolve().parent.parent
 folder = tempfile.TemporaryDirectory()  # deleted when the program ends
