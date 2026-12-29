@@ -849,8 +849,7 @@ def test_a_damaged_card_does_not_stop_answers_to_others(desktop, make_engine, co
     given = [answer(damaged, 3, now - 60), answer(card, 3, now - 30)]
     result = make_engine().replay_answers(given)
     assert (result["skipped"], result["replayed"]) == (1, 1)
-    with pytest.raises(EngineError, match="Check Database"):
-        make_engine().build_cards()
+    assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [card]
 
 
 def test_a_database_error_with_a_good_card_keeps_the_answers(desktop, make_engine, monkeypatch):
@@ -909,6 +908,21 @@ def test_latex_that_is_not_shown_does_not_matter(desktop, make_engine):
     desktop.col.update_note(note)
     desktop.sync(upload=True)
     assert len(read_cards(make_engine().build_cards())[1]) == 1
+
+
+def test_a_note_with_too_few_fields_is_left_out(desktop, make_engine):
+    lost, card = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
+    desktop.col.db.execute("update notes set flds = 'a' where id = (select nid from cards where id = ?)", lost)
+    desktop.sync(upload=True)
+    assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [card]
+
+
+def test_a_card_whose_home_deck_is_gone_is_left_out(desktop, make_engine):
+    lost, card = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
+    filtered = desktop.col.decks.new_filtered("Cram")
+    desktop.col.db.execute("update cards set did = ?, odid = 12345 where id = ?", filtered, lost)
+    desktop.sync(upload=True)
+    assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [card]
 
 
 def test_a_damaged_note_is_left_out(desktop, make_engine):

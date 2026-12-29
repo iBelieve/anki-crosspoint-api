@@ -26,7 +26,6 @@ from anki.consts import (
     MODEL_STD,
     QUEUE_TYPE_LRN,
     QUEUE_TYPE_MANUALLY_BURIED,
-    QUEUE_TYPE_NEW,
     QUEUE_TYPE_SIBLING_BURIED,
     QUEUE_TYPE_SUSPENDED,
     REVLOG_CRAM,
@@ -508,19 +507,19 @@ class Engine:
 
     def _choose_cards(self, col: Collection) -> CardFile:
         now = time.time()
-        # Cards borrowed by filtered decks go back to their own decks first.
-        for deck in col.decks.all():
-            if deck["dyn"]:
-                col.sched.empty_filtered_deck(DeckId(deck["id"]))
         first_day_start = col._backend.sched_timing_today().next_day_at - SECONDS_PER_DAY
         listed = [self._deck_id(col, name) for name in self._config.decks]
         # A deck under another listed one is already part of it.
         roots = [i for i in dict.fromkeys(listed) if not any(p["id"] in listed for p in col.decks.parents(i))]
+        self._delete_unusable_cards(col, roots)
+        # Cards borrowed by filtered decks go back to their own decks first.
+        for deck in col.decks.all():
+            if deck["dyn"]:
+                col.sched.empty_filtered_deck(DeckId(deck["id"]))
         decks, deck_index = self._deck_table(col, roots)
 
         cards: list[Card] = []
         notes: dict[int, int] = {}
-        all_checked = False
         for day in range(self._config.days):
             day_start = first_day_start + day * SECONDS_PER_DAY
             noon = day_start + SECONDS_PER_DAY // 2
@@ -528,34 +527,13 @@ class Engine:
                 # Brings back what was buried until this day.
                 col._backend.sched_timing_today()
                 for root in roots:
-                    shown: dict[int, Card | None] = {}
-                    left_out = None
-                    while left_out != []:  # others can take their place
-                        chosen = self._queue(col, root)
-                        if day == 0:
-                            chosen += self._later_today(col, root, {card_id for card_id, _ in chosen})
-                        found: list[Card] = []
-                        left_out = []
-                        for card_id, states in chosen:
-                            if card_id not in shown:
-                                shown[card_id] = self._card(col, card_id, states, day, day_start, deck_index, notes)
-                            card = shown[card_id]
-                            if card is None:
-                                left_out.append(CardId(card_id))
-                            else:
-                                found.append(card)
-                        if left_out:
-                            col.sched.suspend_cards(left_out)
-                        if left_out and not all_checked:
-                            # The queue only has a day's worth of new cards. Look at all
-                            # the others now, instead of a few in each round.
-                            all_checked = True
-                            for card_id in self._new_cards(col, roots):
-                                states = col._backend.get_scheduling_states(card_id)
-                                if not self._card(col, card_id, states, day, day_start, deck_index, notes):
-                                    left_out.append(card_id)
-                            col.sched.suspend_cards(left_out)
-                    cards += found
+                    chosen = self._queue(col, root)
+                    if day == 0:
+                        chosen += self._later_today(col, root, {card_id for card_id, _ in chosen})
+                    cards += [
+                        self._card(col, card_id, states, day, day_start, deck_index, notes)
+                        for card_id, states in chosen
+                    ]
                     # Out of the way, so that the next day brings the next cards.
                     if chosen:
                         col.sched.suspend_cards([CardId(card_id) for card_id, _ in chosen])
@@ -583,15 +561,38 @@ class Engine:
         """What Anki would show now, in Anki's order and within its limits."""
         col.decks.set_current(root)
         assert isinstance(col.sched, Scheduler)
-        try:
-            queued = col.sched.get_queued_cards(fetch_limit=MAX_CARDS)
-        except DBError as error:
-            raise EngineError("Anki cannot read one of the cards; use Check Database in Anki") from error
+        queued = col.sched.get_queued_cards(fetch_limit=MAX_CARDS)
         return [(q.card.id, q.states) for q in queued.cards]
 
-    def _new_cards(self, col: Collection, roots: Sequence[DeckId]) -> list[CardId]:
-        decks = [deck_id for root in roots for deck_id in col.decks.deck_and_child_ids(root)]
-        return _db(col).list(f"select id from cards where queue = {QUEUE_TYPE_NEW} and did in {_id_list(decks)}")
+    def _delete_unusable_cards(self, col: Collection, roots: Sequence[DeckId]) -> None:
+        """Takes the cards that the reader cannot show out of this copy, before Anki
+        counts them for a day's limit or fails to read one."""
+        decks = _id_list([deck_id for root in roots for deck_id in col.decks.deck_and_child_ids(root)])
+        reasons: dict[str, list[int]] = {}
+        for card_id in _db(col).list(
+            f"select id from cards where queue != {QUEUE_TYPE_SUSPENDED} and (did in {decks} or odid in {decks})"
+        ):
+            if reason := self._why_unusable(col, card_id):
+                reasons.setdefault(reason, []).append(card_id)
+        if lost := _db(col).list("select id from cards where odid != 0 and odid not in (select id from decks)"):
+            reasons["home deck is gone; use Check Database in Anki"] = lost
+        for reason, ids in reasons.items():
+            log.warning("left out %d cards: %s, such as %s", len(ids), reason, ids[:5])
+            _db(col).execute(f"delete from cards where id in {_id_list(ids)}")
+
+    def _why_unusable(self, col: Collection, card_id: int) -> str | None:
+        damaged = "damaged; use Check Database in Anki"
+        if self._is_damaged(col, card_id):
+            return damaged
+        card = col.get_card(CardId(card_id))
+        if len(card.note().fields) != len(card.note_type()["flds"]):
+            return damaged
+        content = self._content(card)
+        if not (content.question and content.answer):
+            return "a side without text"
+        if _LATEX.search(content.question) or _LATEX.search(content.answer):
+            return "LaTeX"
+        return None if text_fits(content) else "too much text"
 
     def _later_today(self, col: Collection, root: DeckId, seen: set[int]) -> list[tuple[int, SchedulingStates]]:
         """Learning cards due later today, which Anki's queue leaves out until then."""
@@ -610,17 +611,10 @@ class Engine:
         day_start: int,
         deck_index: dict[int, int],
         notes: dict[int, int],
-    ) -> Card | None:
-        """None, and a line in the log, if the reader cannot show it."""
-        if self._is_damaged(col, card_id):
-            log.warning("left out: card %d is damaged; use Check Database in Anki", card_id)
-            return None
+    ) -> Card:
         card = col.get_card(CardId(card_id))
         content = self._content(card)
-        if not all(side and not _LATEX.search(side) for side in (content.question, content.answer)):
-            log.warning("left out: card %d has a side without text, or LaTeX", card_id)
-            return None
-        shown = Card(
+        return Card(
             card_id=card_id,
             deck=deck_index[card.did],
             day=day,
@@ -640,10 +634,6 @@ class Engine:
             flagged=card.user_flag() != 0,
             marked=card.note().has_tag(MARKED_TAG),
         )
-        if not text_fits(shown):
-            log.warning("left out: card %d has too much text", card_id)
-            return None
-        return shown
 
     def _content(self, card: AnkiCard) -> Content:
         note_type, template = str(card.note_type()["name"]), str(card.template()["name"])
