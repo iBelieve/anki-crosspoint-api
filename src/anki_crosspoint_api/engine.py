@@ -290,6 +290,13 @@ class Engine:
                 result.skipped += 1
         return replayed
 
+    def _can_read(self, col: Collection, card_id: int) -> bool:
+        try:
+            col.get_card(CardId(card_id))
+        except DBError:
+            return False
+        return True
+
     def _is_damaged(self, col: Collection, card_id: int) -> bool:
         try:
             card = col.get_card(CardId(card_id))
@@ -460,7 +467,7 @@ class Engine:
         whole_note = kind in (RECORD_BURY_NOTE, RECORD_SUSPEND_NOTE)
         cards = [card.id]
         if whole_note:
-            cards = [i for i in col.card_ids_of_note(note_id) if not self._is_damaged(col, i)]
+            cards = [i for i in col.card_ids_of_note(note_id) if self._can_read(col, i)]
         # Dated to when it was done, so that a later change on a device that has not
         # synced yet wins.
         with self._clock.at(at_ms / 1000):

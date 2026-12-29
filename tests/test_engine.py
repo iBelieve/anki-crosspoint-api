@@ -926,6 +926,16 @@ def test_a_damaged_sibling_does_not_matter(desktop, make_engine, kind):
     assert desktop.col.db.scalar("select count() from cards where nid < 0") == 0
 
 
+@pytest.mark.parametrize(("kind", "queue"), [(f.RECORD_BURY_NOTE, -3), (f.RECORD_SUSPEND_NOTE, -1)])
+def test_a_damaged_note_can_be_buried_and_suspended(desktop, make_engine, kind, queue):
+    pair = add_pair(desktop)
+    desktop.col.db.execute("update notes set mod = 'x'")
+    desktop.sync(upload=True)
+    assert make_engine().replay_answers([answer(pair[0], kind, just_now(desktop))])["actions"] == 1
+    desktop.sync()
+    assert [desktop.schedule(card)[1] for card in pair] == [queue, queue]
+
+
 def test_a_note_with_too_few_fields_is_left_out(desktop, make_engine):
     lost, card = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
     desktop.col.db.execute("update notes set flds = 'a' where id = (select nid from cards where id = ?)", lost)
