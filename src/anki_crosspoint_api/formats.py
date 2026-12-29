@@ -22,6 +22,8 @@ KIND_NEW, KIND_LEARNING, KIND_REVIEW, KIND_RELEARNING = range(4)
 FILE_FLAG_NEW_IGNORES_REVIEW_LIMIT = 1
 FLAG_HINT_ON_REQUEST = 1
 FLAG_ANSWER_REPLACES_QUESTION = 2
+FLAG_FLAGGED = 4
+FLAG_MARKED = 8
 
 _HEADER = struct.Struct("<4sHHIIIIIIIIBB22x")
 _DECK = struct.Struct("<IHHHHHHBBH6I6I")
@@ -33,6 +35,7 @@ _CRC_OFFSET = 16
 RECORD_UNDO = 0
 RECORD_SENDING = 5  # written before an upload; only the reader needs it
 RECORD_BURY_CARD, RECORD_BURY_NOTE, RECORD_SUSPEND_CARD, RECORD_SUSPEND_NOTE = range(6, 10)
+RECORD_FLAG_CARD, RECORD_UNFLAG_CARD, RECORD_MARK_NOTE, RECORD_UNMARK_NOTE = range(10, 14)
 
 assert _HEADER.size == 64
 assert _DECK.size == 68
@@ -74,6 +77,8 @@ class Card:
     due_at: int = 0
     steps_left: int = 0
     note: int = 0  # the same for cards of one note
+    flagged: bool = False
+    marked: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -157,6 +162,7 @@ def write_card_file(content: CardFile) -> bytes:
         question, answer, hint = _text(card.question), _text(card.answer), _text(card.hint)
         flags = FLAG_HINT_ON_REQUEST * card.hint_on_request
         flags |= FLAG_ANSWER_REPLACES_QUESTION * card.answer_replaces_question
+        flags |= FLAG_FLAGGED * card.flagged | FLAG_MARKED * card.marked
         cards += _CARD.pack(
             card.card_id,
             len(text),
@@ -214,7 +220,7 @@ def read_answer_log(data: bytes) -> tuple[list[Answer], int]:
     end = len(data) - (len(data) - _LOG_HEADER.size) % _ANSWER.size
     for offset in range(_LOG_HEADER.size, end, _ANSWER.size):
         card_id, answered_at_ms, set_id, taken_ms, rating, crc = _ANSWER.unpack_from(data, offset)
-        if crc != zlib.crc32(data[offset : offset + _ANSWER.size - 4]) or rating > RECORD_SUSPEND_NOTE:
+        if crc != zlib.crc32(data[offset : offset + _ANSWER.size - 4]) or rating > RECORD_UNMARK_NOTE:
             damaged += 1
         elif rating == RECORD_SENDING:
             sent = len(answers)

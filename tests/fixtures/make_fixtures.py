@@ -42,6 +42,7 @@ CARDS = f.CardFile(
             due_at=1_700_000_500,
             steps_left=1,
             note=1,
+            flagged=True,
         ),
     ],
 )

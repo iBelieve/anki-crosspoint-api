@@ -136,7 +136,7 @@ def test_late_answers_match_the_same_answers_given_in_anki(desktop, make_engine,
     given += [(card, 1 + i % 4, now - DAY + i * 10) for i, card in enumerate(cards)]
 
     result = make_engine().replay_answers([answer(*g) for g in given])
-    assert result == {"replayed": len(given), "already_recorded": 0, "history_only": 0, "set_aside": 0, "skipped": 0}
+    assert result == {"replayed": len(given), "already_recorded": 0, "history_only": 0, "actions": 0, "skipped": 0}
 
     # The same answers, given on time in Anki on a copy without the reader.
     desktop.col.close()
@@ -203,7 +203,7 @@ def test_impossible_answers_are_skipped(desktop, make_engine):
     now = time.time()
     answers = [answer(card, 3, now + DAY), answer(card, 3, 1000), answer(12345, 3, now - 60)]
     result = make_engine().replay_answers(answers)
-    assert result == {"replayed": 0, "already_recorded": 0, "history_only": 0, "set_aside": 0, "skipped": 3}
+    assert result == {"replayed": 0, "already_recorded": 0, "history_only": 0, "actions": 0, "skipped": 3}
     desktop.sync()
     assert desktop.history(card) == before
 
@@ -439,7 +439,7 @@ def test_burying_and_suspending_reach_anki(desktop, make_engine, kind, queues):
     desktop.sync(upload=True)
     given = [answer(pair[0], kind, max(time.time() - 5, day_start(desktop) + 1))]
     for _ in range(2):  # sending them again changes nothing
-        assert make_engine().replay_answers(given)["set_aside"] == 1
+        assert make_engine().replay_answers(given)["actions"] == 1
         desktop.sync()
         assert [desktop.schedule(card)[1] for card in pair] == queues
         assert desktop.history(pair[0]) == []
@@ -461,10 +461,29 @@ def test_a_card_answered_and_then_suspended_keeps_the_answer(desktop, make_engin
     desktop.sync(upload=True)
     at = time.time() - 30
     result = make_engine().replay_answers([answer(card, 3, at), answer(card, f.RECORD_SUSPEND_CARD, at + 10)])
-    assert (result["replayed"], result["set_aside"]) == (1, 1)
+    assert (result["replayed"], result["actions"]) == (1, 1)
     desktop.sync()
     assert desktop.schedule(card)[1] == -1
     assert len(desktop.history(card)) == 4
+
+
+def test_flags_and_marks_go_both_ways(desktop, make_engine):
+    first, second = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
+    desktop.sync(upload=True)
+    at = time.time() - 60
+
+    def after(*kinds):
+        make_engine().replay_answers([answer(first, kind, at + i) for i, kind in enumerate(kinds)])
+        _, cards = read_cards(make_engine(days=1).build_cards())
+        desktop.sync()
+        card = desktop.col.get_card(first)
+        flags = {c["id"]: c["flags"] for c in cards}
+        assert flags[second] == 0
+        return card.user_flag(), card.note().has_tag("marked"), flags[first]
+
+    assert after(f.RECORD_FLAG_CARD, f.RECORD_MARK_NOTE) == (1, True, f.FLAG_FLAGGED | f.FLAG_MARKED)
+    at += 10
+    assert after(f.RECORD_UNFLAG_CARD, f.RECORD_UNMARK_NOTE) == (0, False, 0)
 
 
 def test_cards_of_one_note_share_a_number(desktop, make_engine):

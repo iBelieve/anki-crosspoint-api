@@ -46,8 +46,13 @@ from .formats import (
     MAX_DECKS,
     RECORD_BURY_CARD,
     RECORD_BURY_NOTE,
+    RECORD_FLAG_CARD,
+    RECORD_MARK_NOTE,
+    RECORD_SENDING,
     RECORD_SUSPEND_CARD,
     RECORD_SUSPEND_NOTE,
+    RECORD_UNFLAG_CARD,
+    RECORD_UNMARK_NOTE,
     Answer,
     Card,
     CardFile,
@@ -65,8 +70,8 @@ MAX_FUTURE_SECS = 600
 MAX_AGE_SECS = 365 * SECONDS_PER_DAY
 SYNC_ATTEMPTS = 3
 MAX_ID_SHIFT_MS = 500
-_BURY = (RECORD_BURY_CARD, RECORD_BURY_NOTE)
-_SUSPEND = (RECORD_SUSPEND_CARD, RECORD_SUSPEND_NOTE)
+RED_FLAG = 1
+MARKED_TAG = "marked"  # what Anki's "Mark Note" adds
 _TYPED_ANSWER = re.compile(r"\[\[type:(?:nc:)?(cloze:)?([^\]]+)\]\]")
 
 
@@ -79,7 +84,7 @@ class ReplayResult:
     replayed: int = 0
     already_recorded: int = 0
     history_only: int = 0  # reviewed again in Anki since, or suspended
-    set_aside: int = 0  # buried or suspended on the reader
+    actions: int = 0  # buried, suspended, flagged or marked on the reader
     skipped: int = 0  # the card is gone, or the time cannot be right
 
 
@@ -234,9 +239,9 @@ class Engine:
         replayed = []
         for answer in answers:
             try:
-                if answer.rating in _BURY + _SUSPEND:
-                    self._set_aside(col, answer)
-                    result.set_aside += 1
+                if answer.rating > RECORD_SENDING:
+                    self._act(col, answer)
+                    result.actions += 1
                 elif self._schedule_has_moved_on(col, answer):
                     self._add_to_history(col, answer)
                     result.history_only += 1
@@ -341,18 +346,24 @@ class Engine:
                 )
             )
 
-    def _set_aside(self, col: Collection, answer: Answer) -> None:
-        """Buries or suspends as Anki's own commands do. Burying ends with the day
+    def _act(self, col: Collection, answer: Answer) -> None:
+        """Does what Anki's own command of that name does. Burying ends with the day
         it was done on; for an earlier day, _todays_state_kept() ends it."""
-        ids = [CardId(answer.card_id)]
-        if answer.rating in (RECORD_BURY_NOTE, RECORD_SUSPEND_NOTE):
-            ids = list(col.get_card(ids[0]).note().card_ids())
+        card = col.get_card(CardId(answer.card_id))
+        note = card.note()
         # Dated to when it was done, so that a later change on another device wins.
         with self._clock.at(answer.answered_at_ms / 1000):
-            if answer.rating in _BURY:
-                col.sched.bury_cards(ids)
-            else:
-                col.sched.suspend_cards(ids)
+            kind = answer.rating
+            if kind in (RECORD_BURY_CARD, RECORD_BURY_NOTE):
+                col.sched.bury_cards([card.id] if kind == RECORD_BURY_CARD else note.card_ids())
+            elif kind in (RECORD_SUSPEND_CARD, RECORD_SUSPEND_NOTE):
+                col.sched.suspend_cards([card.id] if kind == RECORD_SUSPEND_CARD else note.card_ids())
+            elif kind in (RECORD_FLAG_CARD, RECORD_UNFLAG_CARD):
+                col.set_user_flag_for_cards(RED_FLAG if kind == RECORD_FLAG_CARD else 0, [card.id])
+            elif kind == RECORD_MARK_NOTE:
+                col.tags.bulk_add([note.id], MARKED_TAG)
+            elif kind == RECORD_UNMARK_NOTE:
+                col.tags.bulk_remove([note.id], MARKED_TAG)
 
     def _taken(self, col: Collection, answer: Answer) -> int:
         return min(answer.taken_ms, col.get_card(CardId(answer.card_id)).time_limit())
@@ -471,6 +482,8 @@ class Engine:
             steps_left=card.left % 1000,
             # Anki's note ids do not fit; a number per note is enough to match siblings.
             note=notes.setdefault(card.nid, len(notes)) & 0xFFFF,
+            flagged=card.user_flag() != 0,
+            marked=card.note().has_tag(MARKED_TAG),
         )
 
     def _content(self, card: AnkiCard) -> Content:

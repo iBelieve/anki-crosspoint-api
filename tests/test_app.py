@@ -36,7 +36,7 @@ def test_a_whole_sync(client, tmp_path, sync_url, clock):
     data = f.write_answer_log([answer(card, 3, time.time() - 60)])
     response = client.post("/api/v1/answers", headers=AUTH, data=data)
     assert response.json == {
-        "received": 1, "damaged": 0, "replayed": 1, "already_recorded": 0, "history_only": 0, "set_aside": 0, "skipped": 0,
+        "received": 1, "damaged": 0, "replayed": 1, "already_recorded": 0, "history_only": 0, "actions": 0, "skipped": 0,
     }  # fmt: skip
     assert [p.read_bytes() for p in (tmp_path / "data/answers").iterdir()] == [data]
     desktop.sync()

@@ -19,7 +19,8 @@ described in crosspoint-reader's
 - Sending the same answers again does nothing.
 - If Anki has a later review of a card, or the card is suspended, the reader's
   answer is added to its history and the schedule stays as it is.
-- Cards buried or suspended on the reader are buried or suspended in Anki.
+- Burying, suspending, flagging (in red) and marking on the reader do the same in
+  Anki.
   Burying ends with the day it was done on, as in Anki.
 - Answers for deleted cards, dated in the future or over a year old are skipped
   and logged.
@@ -33,7 +34,7 @@ other than 200 and a JSON body with `error`.
 
 | Call | Body | Result |
 |---|---|---|
-| `POST /api/v1/answers` | the reader's answer log | counts as JSON: `received`, `damaged`, `replayed`, `already_recorded`, `history_only`, `set_aside`, `skipped` |
+| `POST /api/v1/answers` | the reader's answer log | counts as JSON: `received`, `damaged`, `replayed`, `already_recorded`, `history_only`, `actions`, `skipped` |
 | `GET /api/v1/cards` | | a new card file |
 
 After a 200 the reader may delete the answers it sent. `GET /healthz` needs no
