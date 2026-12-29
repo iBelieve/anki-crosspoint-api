@@ -1,8 +1,10 @@
 """The engine against the real Anki backend and sync server, with made-up cards."""
 
 import os
+import sqlite3
 import struct
 import time
+from types import SimpleNamespace
 
 import pytest
 from anki.collection import Collection
@@ -1291,6 +1293,69 @@ def test_which_siblings_are_buried(desktop, make_engine, clock, learning):
     days = {c["id"]: c["day"] for c in cards}
     assert days[first] == 0
     assert days[second] == (1 if learning else 0)
+
+
+def turn_on_burying(col):
+    config = col.decks.config_dict_for_deck_id(col.decks.id("Memory"))
+    config["new"]["bury"] = config["rev"]["bury"] = True
+    col.decks.update_config(config)
+
+
+def test_siblings_stay_apart_in_the_deck_above(desktop, make_engine):
+    col = desktop.col
+    set_limits(desktop, 0, reviews=50)
+    turn_on_burying(col)
+    config = col.decks.get_config(col.decks.add_config_returning_id("top"))
+    config["rev"]["perDay"], config["new"]["perDay"] = 2, 0
+    config["new"]["bury"] = config["rev"]["bury"] = True
+    col.decks.update_config(config)
+    top = col.decks.by_name("Memory")
+    top["conf"] = config["id"]
+    col.decks.save(top)
+    older = [desktop.add(f"older {i}", deck="Memory::A", days_ago=9) for i in range(2)]
+    note = col.new_note(col.models.by_name("Basic (and reversed card)"))
+    note["Front"], note["Back"] = "text", "reference"
+    col.add_note(note, col.decks.id("Memory::A"))
+    first, second = note.card_ids()
+    col.set_deck([second], col.decks.id("Memory::B"))
+    col.sched.set_due_date([*older, first], "0")
+    col.sched.set_due_date([second], "1")
+    col.db.execute("update cards set due = due - 2 where id in (?, ?)", *older)
+    desktop.sync(upload=True)
+    _, cards = read_cards(make_engine().build_cards())
+    assert {c["id"]: c["day"] for c in cards} == {**dict.fromkeys(older, 0), first: 0, second: 2}
+
+
+def test_a_damaged_sibling_in_another_deck_does_not_stop_the_rest(desktop, make_engine):
+    col = desktop.col
+    turn_on_burying(col)
+    note = col.new_note(col.models.by_name("Basic (and reversed card)"))
+    note["Front"], note["Back"] = "text", "reference"
+    col.add_note(note, col.decks.id("Memory::A"))
+    first, second = note.card_ids()
+    col.set_deck([second], col.decks.id("Other"))
+    desktop.sync(upload=True)
+    engine = make_engine()
+    engine.build_cards()
+    with sqlite3.connect(engine._path) as db:
+        db.execute("update cards set ivl = -5 where id = ?", (second,))
+    assert [c["id"] for c in read_cards(engine.build_cards())[1]] == [first]
+
+
+def test_a_card_left_in_the_preview_queue_is_sent(desktop, make_engine):
+    card = desktop.add("previewed", deck="Memory::A")
+    desktop.col.db.execute("update cards set queue = 4, due = ? where id = ?", int(time.time()), card)
+    desktop.sync(upload=True)
+    assert [c["id"] for c in read_cards(make_engine().build_cards())[1]] == [card]
+
+
+def test_all_of_the_file_is_as_of_one_moment(desktop, make_engine, monkeypatch):
+    review_card(desktop, "r")
+    desktop.sync(upload=True)
+    next_day = desktop.col._backend.sched_timing_today().next_day_at
+    monkeypatch.setattr("anki_crosspoint_api.engine.time", SimpleNamespace(time=lambda: next_day + 60.0))
+    data = make_engine().build_cards()
+    assert struct.unpack_from("<I", data, 28) == (next_day,)
 
 
 def test_a_higher_limit_for_today_reaches_the_reader(desktop, make_engine):

@@ -116,6 +116,36 @@ def parse(b):
     return nd, out
 
 
+def shown_today(b, cards):
+    """New, learning and review cards of the first deck today, within the limits of the
+    decks, as StudyQueue::survey() in crosspoint-reader counts them."""
+    limits, parents = [], []
+    for i in range(struct.unpack_from("<H", b, 6)[0]):
+        parent, *_, new, reviews = struct.unpack_from("<HHHHH", b, 64 + i * 68 + 6)
+        parents.append(parent)
+        limits.append((new, reviews))
+    used = [[0, 0] for _ in limits]
+    counts = [0, 0, 0]
+    for fresh in (False, True):
+        for card in cards:
+            if card["day"] > 0 or (card["kind"] == 0) != fresh:
+                continue
+            decks = [card["deck"]]
+            while parents[decks[-1]] != 0xFFFF:
+                decks.append(parents[decks[-1]])
+            if decks[-1] != 0:
+                continue
+            if card["due"]:
+                counts[1] += 1
+                continue
+            if any((fresh and used[d][0] >= limits[d][0]) or sum(used[d]) >= limits[d][1] for d in decks):
+                continue
+            for d in decks:
+                used[d][0 if fresh else 1] += 1
+            counts[0 if fresh else 2] += 1
+    return tuple(counts)
+
+
 def state(p):
     db = sqlite3.connect(p)
     db.create_collation("unicase", lambda a, b: (a.lower() > b.lower()) - (a.lower() < b.lower()))
@@ -220,8 +250,7 @@ try:
 
     tree = node(col.sched.deck_due_tree(), root)
     col.close()
-    d0 = [c for c in cs if c["day"] == 0]
-    got = (sum(c["kind"] == 0 for c in d0), sum(c["kind"] in (1, 3) for c in d0), sum(c["kind"] == 2 for c in d0))
+    got = shown_today(raw, cs)
     want = (tree.new_count, tree.learn_count, tree.review_count)
     check("today's new/learning/review counts match Anki's deck list", got == want, f"reader {got} Anki {want}")
 

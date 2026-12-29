@@ -106,6 +106,7 @@ class _ChosenCards:
     cards: dict[int, Card]  # by card id, in the file's order
     deck_index: dict[int, int]  # deck id to its place in the file
     notes: dict[int, int] = field(default_factory=dict)  # note id to a small number
+    queues: dict[int, int] = field(default_factory=dict)  # card id to its queue when it was chosen
 
 
 class Engine:
@@ -548,7 +549,9 @@ class Engine:
     def _choose_cards(self, path: Path) -> CardFile:
         """Uses up the collection at `path`."""
         now = time.time()
-        with self._open(path) as col:
+        # All as of now, even if a new day starts meanwhile.
+        with self._clock.at(now), self._open(path) as col:
+            first_day_start = col._backend.sched_timing_today().next_day_at - SECONDS_PER_DAY
             listed = [self._deck_id(col, name) for name in self._config.decks]
             # A deck under another listed one is already part of it.
             roots = [i for i in dict.fromkeys(listed) if not any(p["id"] in listed for p in col.decks.parents(i))]
@@ -562,7 +565,6 @@ class Engine:
 
         chosen = _ChosenCards({}, deck_index)
         with self._open(path) as col:
-            first_day_start = col._backend.sched_timing_today().next_day_at - SECONDS_PER_DAY
             learn_ahead_secs = col.get_preferences().scheduling.learn_ahead_secs
             new_ignores_review_limit = bool(col.get_config("newCardsIgnoreReviewLimit", False))
             # Anki's option "Limits start from top".
@@ -623,14 +625,24 @@ class Engine:
         taken: set[int] = set()
         for day, day_start in self._each_day(col, first_day_start, now):
             seen = [card_id for card_id, card in above.items() if card.day == day and card_id not in taken]
-            _bury_siblings(col, seen)
+            # Not a sibling that the deck above shows on the day after the card that buries
+            # it: with room left, that deck would then show both on the same day.
+            buried: set[int] = set()
+            for card_id, card in above.items():
+                if card.day >= day:
+                    for sibling in _siblings_it_buries(col, card_id, chosen):
+                        shown = above.get(sibling)
+                        if card.day == day or (shown and shown.day == card.day + 1):
+                            buried.add(sibling)
+            _bury(col, buried.difference(seen))
             for deck_id in subdecks:
                 found = self._queue(col, deck_id)
                 for card_id, states in found.items():
                     earlier = chosen.cards.get(card_id)
                     if len(chosen.cards) < MAX_CARDS if earlier is None else earlier.day > day:
                         chosen.cards[card_id] = self._card(col, card_id, states, day, day_start, chosen)
-                _bury_siblings(col, list(found))
+                siblings = [_siblings_it_buries(col, card_id, chosen) for card_id in found]
+                _bury(col, set().union(*siblings) - found.keys())
                 seen += found
             _suspend(col, seen)
             taken.update(seen)
@@ -691,6 +703,7 @@ class Engine:
     ) -> Card:
         card = col.get_card(CardId(card_id))
         content = self._content(card)
+        chosen.queues.setdefault(card_id, card.queue)
         return Card(
             card_id=card_id,
             deck=chosen.deck_index[card.did],
@@ -802,25 +815,36 @@ def _suspend(col: Collection, card_ids: Iterable[int]) -> None:
         col.sched.suspend_cards(ids)
 
 
-def _bury_siblings(col: Collection, card_ids: Sequence[int]) -> None:
-    """Buries what Anki buries once these cards are answered."""
-    chosen = set(card_ids)
-    found: set[int] = set()
-    for card_id in card_ids:
-        card = col.get_card(CardId(card_id))
-        config = col.decks.config_dict_for_deck_id(card.did)
-        # In the order in which Anki brings cards. One never buries a kind before its own.
-        kinds = (
-            (QUEUE_TYPE_LRN, False),
-            (QUEUE_TYPE_DAY_LEARN_RELEARN, config.get("buryInterdayLearning", False)),
-            (QUEUE_TYPE_REV, config["rev"]["bury"]),
-            (QUEUE_TYPE_NEW, config["new"]["bury"]),
+def _bury(col: Collection, card_ids: Iterable[int]) -> None:
+    if ids := [CardId(card_id) for card_id in card_ids]:
+        col.sched.bury_cards(ids, manual=False)
+
+
+def _siblings_it_buries(col: Collection, card_id: int, chosen: _ChosenCards) -> set[int]:
+    """What Anki buries once this card is answered, in the listed decks."""
+    card = col.get_card(CardId(card_id))
+    config = col.decks.config_dict_for_deck_id(card.did)
+    # In the order in which Anki brings cards. One never buries a kind before its own.
+    kinds = (
+        (QUEUE_TYPE_LRN, False),
+        (QUEUE_TYPE_DAY_LEARN_RELEARN, config.get("buryInterdayLearning", False)),
+        (QUEUE_TYPE_REV, config["rev"]["bury"]),
+        (QUEUE_TYPE_NEW, config["new"]["bury"]),
+    )
+    order = [int(queue) for queue, _ in kinds]
+    queue = chosen.queues.get(card_id, card.queue)
+    first = order.index(queue) if queue in order else 0  # Anki treats a previewed card as learning
+    queues = [int(queue) for queue, buries in kinds[first:] if buries]
+    if not queues:
+        return set()
+    return set(
+        _db(col).list(
+            f"select id from cards where nid = ? and id != ? and queue in {_id_list(queues)} "
+            f"and did in {_id_list(list(chosen.deck_index))}",
+            card.nid,
+            card_id,
         )
-        first = [queue for queue, _ in kinds].index(card.queue)
-        if queues := [int(queue) for queue, buries in kinds[first:] if buries]:
-            found.update(_db(col).list(f"select id from cards where nid = ? and queue in {_id_list(queues)}", card.nid))
-    if siblings := [CardId(i) for i in found if i not in chosen]:
-        col.sched.bury_cards(siblings, manual=False)
+    )
 
 
 def _without_unused_decks(decks: Sequence[Deck], cards: Sequence[Card]) -> tuple[list[Deck], list[Card]]:
