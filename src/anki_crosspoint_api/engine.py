@@ -41,7 +41,20 @@ from anki.sync_pb2 import SyncCollectionResponse
 from .clock import Clock
 from .config import Config
 from .content import Content, render_layout, render_templates
-from .formats import MAX_CARDS, MAX_DECKS, Answer, Card, CardFile, Deck, text_fits, write_card_file
+from .formats import (
+    MAX_CARDS,
+    MAX_DECKS,
+    RECORD_BURY_CARD,
+    RECORD_BURY_NOTE,
+    RECORD_SUSPEND_CARD,
+    RECORD_SUSPEND_NOTE,
+    Answer,
+    Card,
+    CardFile,
+    Deck,
+    text_fits,
+    write_card_file,
+)
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +65,8 @@ MAX_FUTURE_SECS = 600
 MAX_AGE_SECS = 365 * SECONDS_PER_DAY
 SYNC_ATTEMPTS = 3
 MAX_ID_SHIFT_MS = 500
+_BURY = (RECORD_BURY_CARD, RECORD_BURY_NOTE)
+_SUSPEND = (RECORD_SUSPEND_CARD, RECORD_SUSPEND_NOTE)
 _TYPED_ANSWER = re.compile(r"\[\[type:(?:nc:)?(cloze:)?([^\]]+)\]\]")
 
 
@@ -64,6 +79,7 @@ class ReplayResult:
     replayed: int = 0
     already_recorded: int = 0
     history_only: int = 0  # reviewed again in Anki since, or suspended
+    set_aside: int = 0  # buried or suspended on the reader
     skipped: int = 0  # the card is gone, or the time cannot be right
 
 
@@ -218,7 +234,10 @@ class Engine:
         replayed = []
         for answer in answers:
             try:
-                if self._schedule_has_moved_on(col, answer):
+                if answer.rating in _BURY + _SUSPEND:
+                    self._set_aside(col, answer)
+                    result.set_aside += 1
+                elif self._schedule_has_moved_on(col, answer):
                     self._add_to_history(col, answer)
                     result.history_only += 1
                 else:
@@ -322,6 +341,19 @@ class Engine:
                 )
             )
 
+    def _set_aside(self, col: Collection, answer: Answer) -> None:
+        """Buries or suspends as Anki's own commands do. Burying ends with the day
+        it was done on; for an earlier day, _todays_state_kept() ends it."""
+        ids = [CardId(answer.card_id)]
+        if answer.rating in (RECORD_BURY_NOTE, RECORD_SUSPEND_NOTE):
+            ids = list(col.get_card(ids[0]).note().card_ids())
+        # Dated to when it was done, so that a later change on another device wins.
+        with self._clock.at(answer.answered_at_ms / 1000):
+            if answer.rating in _BURY:
+                col.sched.bury_cards(ids)
+            else:
+                col.sched.suspend_cards(ids)
+
     def _taken(self, col: Collection, answer: Answer) -> int:
         return min(answer.taken_ms, col.get_card(CardId(answer.card_id)).time_limit())
 
@@ -363,6 +395,7 @@ class Engine:
         decks, deck_index = self._deck_table(col, roots)
 
         cards: list[Card] = []
+        notes: dict[int, int] = {}
         for day in range(self._config.days):
             noon = first_day_start + day * SECONDS_PER_DAY + SECONDS_PER_DAY // 2
             with self._clock.at(now if day == 0 else noon):
@@ -373,7 +406,7 @@ class Engine:
                     if day == 0:
                         chosen += self._later_today(col, root, {card_id for card_id, _ in chosen})
                     for card_id, states in chosen:
-                        card = self._card(col, card_id, states, day, deck_index)
+                        card = self._card(col, card_id, states, day, deck_index, notes)
                         if text_fits(card):
                             cards.append(card)
                         else:
@@ -411,7 +444,13 @@ class Engine:
         return [(i, col._backend.get_scheduling_states(i)) for i in ids if i not in seen]
 
     def _card(
-        self, col: Collection, card_id: int, states: SchedulingStates, day: int, deck_index: dict[int, int]
+        self,
+        col: Collection,
+        card_id: int,
+        states: SchedulingStates,
+        day: int,
+        deck_index: dict[int, int],
+        notes: dict[int, int],
     ) -> Card:
         card = col.get_card(CardId(card_id))
         content = self._content(card)
@@ -430,6 +469,8 @@ class Engine:
             labels=[_clean_label(label) for label in col._backend.describe_next_states(states)],
             due_at=card.due if card.queue == QUEUE_TYPE_LRN else 0,
             steps_left=card.left % 1000,
+            # Anki's note ids do not fit; a number per note is enough to match siblings.
+            note=notes.setdefault(card.nid, len(notes)) & 0xFFFF,
         )
 
     def _content(self, card: AnkiCard) -> Content:

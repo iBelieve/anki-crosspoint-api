@@ -65,7 +65,10 @@ def test_refuses_what_the_reader_would_reject(content):
 
 def test_reads_the_readers_log():
     answers, damaged = f.read_answer_log((FIXTURES / "answers.log").read_bytes())
-    assert answers == [f.Answer(1_600_000_000_123, 1_700_000_100_000, 4321, 3, SET_ID)]
+    assert answers == [
+        f.Answer(1_600_000_000_123, 1_700_000_100_000, 4321, 3, SET_ID),
+        f.Answer(1_600_000_000_456, 1_700_000_300_000, 0, f.RECORD_SUSPEND_NOTE, SET_ID),
+    ]
     assert damaged == 0
 
 
@@ -83,9 +86,14 @@ def test_an_answer_already_sent_cannot_be_undone():
     assert f.read_answer_log(f.write_answer_log(records)) == ([given], 0)
 
 
-def test_an_empty_or_cut_off_log_has_no_answers():
+def test_an_empty_log_has_no_answers():
     assert f.read_answer_log(b"") == ([], 0)
-    assert f.read_answer_log(b"CFA1") == ([], 0)
+
+
+def test_refuses_a_cut_off_log():
+    # The reader deletes its answers once a log is accepted.
+    with pytest.raises(f.FormatError):
+        f.read_answer_log(b"CFA1\x01")
 
 
 @pytest.mark.parametrize("header", [b"nope" + bytes(12), b"CFA1\x02\x00\x20\x00" + bytes(8)])

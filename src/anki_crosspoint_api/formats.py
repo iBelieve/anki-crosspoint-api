@@ -32,6 +32,7 @@ _CRC_OFFSET = 16
 
 RECORD_UNDO = 0
 RECORD_SENDING = 5  # written before an upload; only the reader needs it
+RECORD_BURY_CARD, RECORD_BURY_NOTE, RECORD_SUSPEND_CARD, RECORD_SUSPEND_NOTE = range(6, 10)
 
 assert _HEADER.size == 64
 assert _DECK.size == 68
@@ -72,6 +73,7 @@ class Card:
     answer_replaces_question: bool = False
     due_at: int = 0
     steps_left: int = 0
+    note: int = 0  # the same for cards of one note
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -91,7 +93,7 @@ class Answer:
     card_id: int
     answered_at_ms: int
     taken_ms: int
-    rating: int
+    rating: int  # 1 to 4, or one of the RECORD_ numbers
     set_id: int = 0
 
 
@@ -168,7 +170,7 @@ def write_card_file(content: CardFile) -> bytes:
             card.due_at,
             min(card.steps_left, 0xFF),
             flags,
-            0,
+            card.note,
             *card.next,
             *(_label(label) for label in card.labels),
         )
@@ -197,8 +199,10 @@ def write_card_file(content: CardFile) -> bytes:
 
 def read_answer_log(data: bytes) -> tuple[list[Answer], int]:
     """The answers not taken back, in the order given, and how many records were damaged."""
-    if len(data) < _LOG_HEADER.size:
+    if not data:
         return [], 0
+    if len(data) < _LOG_HEADER.size:
+        raise FormatError("the answer log was cut short")
     magic, version, record_bytes = _LOG_HEADER.unpack_from(data)
     if magic != b"CFA1":
         raise FormatError("not an answer log")
@@ -210,7 +214,7 @@ def read_answer_log(data: bytes) -> tuple[list[Answer], int]:
     end = len(data) - (len(data) - _LOG_HEADER.size) % _ANSWER.size
     for offset in range(_LOG_HEADER.size, end, _ANSWER.size):
         card_id, answered_at_ms, set_id, taken_ms, rating, crc = _ANSWER.unpack_from(data, offset)
-        if crc != zlib.crc32(data[offset : offset + _ANSWER.size - 4]) or rating > RECORD_SENDING:
+        if crc != zlib.crc32(data[offset : offset + _ANSWER.size - 4]) or rating > RECORD_SUSPEND_NOTE:
             damaged += 1
         elif rating == RECORD_SENDING:
             sent = len(answers)
@@ -226,7 +230,7 @@ def read_answer_log(data: bytes) -> tuple[list[Answer], int]:
 
 
 def write_answer_log(records: Sequence[Answer]) -> bytes:
-    """What the reader writes. A rating can also be RECORD_UNDO or RECORD_SENDING. Used by tests and tools."""
+    """What the reader writes. Used by tests and tools."""
     out = bytearray(_LOG_HEADER.pack(b"CFA1", ANSWER_LOG_VERSION, _ANSWER.size))
     for r in records:
         body = _ANSWER.pack(r.card_id, r.answered_at_ms, r.set_id, r.taken_ms, r.rating, 0)[:-4]

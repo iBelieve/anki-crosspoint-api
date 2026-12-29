@@ -117,7 +117,7 @@ def read_cards(data):
             {
                 "id": v[0], "question": text(v[1], v[2]), "answer": text(v[1] + v[2], v[3]),
                 "hint": text(v[1] + v[2] + v[3], v[4]), "shown": v[5], "deck": v[6], "day": v[7], "kind": v[8],
-                "due_at": v[9], "steps_left": v[10], "flags": v[11], "next": v[13:17],
+                "due_at": v[9], "steps_left": v[10], "flags": v[11], "note": v[12], "next": v[13:17],
                 "labels": [label.rstrip(b"\0").decode() for label in v[17:]],
             }
         )  # fmt: skip
@@ -136,7 +136,7 @@ def test_late_answers_match_the_same_answers_given_in_anki(desktop, make_engine,
     given += [(card, 1 + i % 4, now - DAY + i * 10) for i, card in enumerate(cards)]
 
     result = make_engine().replay_answers([answer(*g) for g in given])
-    assert result == {"replayed": len(given), "already_recorded": 0, "history_only": 0, "skipped": 0}
+    assert result == {"replayed": len(given), "already_recorded": 0, "history_only": 0, "set_aside": 0, "skipped": 0}
 
     # The same answers, given on time in Anki on a copy without the reader.
     desktop.col.close()
@@ -203,7 +203,7 @@ def test_impossible_answers_are_skipped(desktop, make_engine):
     now = time.time()
     answers = [answer(card, 3, now + DAY), answer(card, 3, 1000), answer(12345, 3, now - 60)]
     result = make_engine().replay_answers(answers)
-    assert result == {"replayed": 0, "already_recorded": 0, "history_only": 0, "skipped": 3}
+    assert result == {"replayed": 0, "already_recorded": 0, "history_only": 0, "set_aside": 0, "skipped": 3}
     desktop.sync()
     assert desktop.history(card) == before
 
@@ -416,15 +416,73 @@ def test_todays_answers_count_on_other_devices(desktop, make_engine):
     assert desktop.col.sched.deck_due_tree(desktop.col.decks.id("Memory")).new_count == 1
 
 
-def test_yesterdays_answers_do_not_bury_siblings_today(desktop, make_engine):
-    config = set_limits(desktop, 20)
-    config["new"]["bury"] = True
-    desktop.col.decks.update_config(config)
+def add_pair(desktop):
+    """The two cards of one note."""
     with desktop.clock.at(time.time() - 3 * DAY):
         note = desktop.col.new_note(desktop.col.models.by_name("Basic (and reversed card)"))
         note["Front"], note["Back"] = "a", "b"
         desktop.col.add_note(note, desktop.col.decks.id("Memory::Verses"))
-    first, second = note.card_ids()
+    return note.card_ids()
+
+
+@pytest.mark.parametrize(
+    ("kind", "queues"),
+    [
+        (f.RECORD_BURY_CARD, [-3, 0]),
+        (f.RECORD_BURY_NOTE, [-3, -3]),
+        (f.RECORD_SUSPEND_CARD, [-1, 0]),
+        (f.RECORD_SUSPEND_NOTE, [-1, -1]),
+    ],
+)
+def test_burying_and_suspending_reach_anki(desktop, make_engine, kind, queues):
+    pair = add_pair(desktop)
+    desktop.sync(upload=True)
+    given = [answer(pair[0], kind, max(time.time() - 5, day_start(desktop) + 1))]
+    for _ in range(2):  # sending them again changes nothing
+        assert make_engine().replay_answers(given)["set_aside"] == 1
+        desktop.sync()
+        assert [desktop.schedule(card)[1] for card in pair] == queues
+        assert desktop.history(pair[0]) == []
+
+
+def test_burying_ends_with_its_day_and_suspending_does_not(desktop, make_engine):
+    buried, suspended = add_pair(desktop), add_pair(desktop)
+    desktop.sync(upload=True)
+    yesterday = time.time() - DAY
+    make_engine().replay_answers(
+        [answer(buried[0], f.RECORD_BURY_NOTE, yesterday), answer(suspended[0], f.RECORD_SUSPEND_NOTE, yesterday)]
+    )
+    desktop.sync()
+    assert [desktop.schedule(card)[1] for card in buried + suspended] == [0, 0, -1, -1]
+
+
+def test_a_card_answered_and_then_suspended_keeps_the_answer(desktop, make_engine):
+    card = review_card(desktop, "a")
+    desktop.sync(upload=True)
+    at = time.time() - 30
+    result = make_engine().replay_answers([answer(card, 3, at), answer(card, f.RECORD_SUSPEND_CARD, at + 10)])
+    assert (result["replayed"], result["set_aside"]) == (1, 1)
+    desktop.sync()
+    assert desktop.schedule(card)[1] == -1
+    assert len(desktop.history(card)) == 4
+
+
+def test_cards_of_one_note_share_a_number(desktop, make_engine):
+    config = set_limits(desktop, 20)
+    config["new"]["bury"] = False
+    desktop.col.decks.update_config(config)
+    pair, other = add_pair(desktop), desktop.add("n", days_ago=3)
+    desktop.sync(upload=True)
+    _, cards = read_cards(make_engine(days=1).build_cards())
+    notes = {card["id"]: card["note"] for card in cards}
+    assert notes[pair[0]] == notes[pair[1]] != notes[other]
+
+
+def test_yesterdays_answers_do_not_bury_siblings_today(desktop, make_engine):
+    config = set_limits(desktop, 20)
+    config["new"]["bury"] = True
+    desktop.col.decks.update_config(config)
+    first, second = add_pair(desktop)
     desktop.sync(upload=True)
     make_engine().replay_answers([answer(first, 4, time.time() - DAY)])
     desktop.sync()

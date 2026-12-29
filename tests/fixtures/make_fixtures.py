@@ -41,6 +41,7 @@ CARDS = f.CardFile(
             labels=["<1m", "<10m", "1d", "4d"],
             due_at=1_700_000_500,
             steps_left=1,
+            note=1,
         ),
     ],
 )
@@ -48,6 +49,7 @@ ANSWERS = [
     f.Answer(1_600_000_000_123, 1_700_000_100_000, 4321, 3, SET_ID),
     f.Answer(1_600_000_000_456, 1_700_000_200_000, 1234, 1, SET_ID),
     f.Answer(1_600_000_000_456, 1_700_000_200_000, 1234, f.RECORD_UNDO, SET_ID),
+    f.Answer(1_600_000_000_456, 1_700_000_300_000, 0, f.RECORD_SUSPEND_NOTE, SET_ID),
     f.Answer(0, 0, 0, f.RECORD_SENDING, 0),
 ]
 
