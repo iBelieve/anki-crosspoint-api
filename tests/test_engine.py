@@ -208,7 +208,7 @@ def test_impossible_answers_are_skipped(desktop, make_engine):
     desktop.sync(upload=True)
     before = desktop.history(card)
     now = time.time()
-    answers = [answer(card, 3, now + DAY), answer(card, 3, 1000), answer(12345, 3, now - 60)]
+    answers = [answer(card, 3, 1000), answer(12345, 3, now - 60)]
     result = make_engine().replay_answers(answers)
     assert result == {
         "replayed": 0,
@@ -216,7 +216,7 @@ def test_impossible_answers_are_skipped(desktop, make_engine):
         "history_only": 0,
         "outdated": 0,
         "actions": 0,
-        "skipped": 3,
+        "skipped": 2,
     }
     desktop.sync()
     assert desktop.history(card) == before
@@ -653,24 +653,81 @@ def test_a_late_flag_does_not_undo_a_review_elsewhere(desktop, make_engine):
     assert desktop.schedule(pair[1])[2:7] == before[2:7]
 
 
-def test_an_answer_is_recorded_once_when_the_record_before_it_was_skipped(desktop, make_engine, clock):
-    card = desktop.add("a", days_ago=3)
+def test_records_from_a_fast_clock_keep_their_order(desktop, make_engine, clock):
+    flagged, card = desktop.add("a", days_ago=3), desktop.add("b", days_ago=3)
     desktop.sync(upload=True)
     now = time.time()
-    given = [answer(card, 1, now + 700), answer(card, 3, now)]
+    given = [
+        answer(flagged, f.RECORD_FLAG_CARD, now + 200),
+        answer(flagged, f.RECORD_UNFLAG_CARD, now),
+        answer(card, 1, now + 200),
+        answer(card, 3, now),
+        answer(card, 4, now - 60),
+    ]
     result = make_engine().replay_answers(given)
-    assert (result["skipped"], result["replayed"]) == (1, 1)
-    with clock.at(now + 300):
-        assert make_engine().replay_answers(given)["already_recorded"] == 1
+    assert (result["actions"], result["replayed"]) == (2, 3)
+    with clock.at(now + 250):
+        assert make_engine().replay_answers(given)["already_recorded"] == 5
     desktop.sync()
-    assert sorted(entry[1] for entry in desktop.history(card)) == [1, 3]
+    assert desktop.col.get_card(flagged).user_flag() == 0
+    assert [entry[1] for entry in desktop.history(card)] == [1, 3, 4]
+    assert desktop.history(card)[0][0] <= time.time() * 1000
+
+
+def test_a_lost_reply_from_the_server_does_not_repeat_an_action(desktop, make_engine, monkeypatch):
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    given = [answer(card, f.RECORD_SUSPEND_CARD, just_now(desktop))]
+    engine = make_engine()
+    sync, calls = engine._sync, []
+
+    def lose_the_second_reply(col):
+        calls.append(required := sync(col))
+        if len(calls) == 2:
+            raise ConnectionError
+        return required
+
+    monkeypatch.setattr(engine, "_sync", lose_the_second_reply)
+    with pytest.raises(ConnectionError):
+        engine.replay_answers(given)
+    desktop.sync()
+    assert desktop.schedule(card)[1] == -1
+    desktop.col.sched.unsuspend_cards([card])
+    desktop.sync()
+    assert make_engine().replay_answers(given)["already_recorded"] == 1
+    desktop.sync()
+    assert desktop.schedule(card)[1] == 0
+
+
+@pytest.mark.parametrize("kind", [3, f.RECORD_MARK_NOTE, f.RECORD_SUSPEND_CARD])
+def test_a_late_record_leaves_newer_dates(desktop, make_engine, kind):
+    card = desktop.add("a", days_ago=3)
+    desktop.col.set_deck([card], desktop.col.decks.id("Memory::Other"))
+    note = desktop.col.get_card(card).note()
+    note["Back"] = "changed"
+    desktop.col.update_note(note)
+    dates = desktop.col.get_card(card).mod, desktop.col.get_note(note.id).mod
+    desktop.sync(upload=True)
+    make_engine().replay_answers([answer(card, kind, time.time() - 300)])
+    desktop.sync()
+    assert desktop.col.get_card(card).mod >= dates[0]
+    assert desktop.col.get_note(note.id).mod >= dates[1]
+
+
+def test_a_deck_with_missing_options_uses_the_defaults(desktop, make_engine):
+    desktop.add("a", days_ago=3)
+    deck = desktop.col.decks.get(desktop.col.decks.id("Memory::Verses"))
+    deck["conf"] = 12345
+    desktop.col.decks.update_dict(deck)
+    desktop.sync(upload=True)
+    assert len(read_cards(make_engine().build_cards())[1]) == 1
 
 
 def test_a_damaged_list_of_actions_does_not_stop_syncing(desktop, make_engine, tmp_path):
     card = desktop.add("a", days_ago=3)
     desktop.sync(upload=True)
     make_engine().build_cards()
-    (tmp_path / "data/actions.json").write_text("")
+    (tmp_path / "data/records.json").write_text("")
     assert make_engine().replay_answers([answer(card, f.RECORD_FLAG_CARD, time.time())])["actions"] == 1
 
 
@@ -695,16 +752,7 @@ def test_actions_are_done_again_for_another_sync_account(desktop, make_engine, t
     make_engine().replay_answers(given)
     (tmp_path / "data/sync-account").write_text("another")
     make_engine().build_cards()
-    assert not (tmp_path / "data/actions.json").exists()
-
-
-def test_an_action_from_the_future_can_be_sent_again(desktop, make_engine, clock):
-    card = desktop.add("a", days_ago=3)
-    desktop.sync(upload=True)
-    given = [answer(card, f.RECORD_SUSPEND_CARD, time.time() + 660)]
-    assert make_engine().replay_answers(given)["skipped"] == 1
-    with clock.at(time.time() + 300):
-        assert make_engine().replay_answers(given)["actions"] == 1
+    assert not (tmp_path / "data/records.json").exists()
 
 
 def bury_siblings(desktop):

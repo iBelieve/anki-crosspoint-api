@@ -1,10 +1,10 @@
 """Tries the service with a copy of a real collection, against a sync server of its own.
 
-    python tools/try_collection.py COPY.anki2 EMPTY_FOLDER
+    python tools/try_collection.py COPY.anki2
 
 It answers, buries, suspends, flags and marks some of the cards, and compares
 the result with the same answers given in Anki. Everything stays on this
-computer. It prints counts, never card text. Run bin/test first, which builds
+computer, in a private folder that is deleted at the end. It prints counts, never card text. Run bin/test first, which builds
 the clock shim.
 """
 
@@ -20,6 +20,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import urllib.request
@@ -29,9 +30,10 @@ from anki.collection import Collection
 
 from anki_crosspoint_api.formats import Answer, write_answer_log
 
-src, W = map(pathlib.Path, sys.argv[1:3])
+src = pathlib.Path(sys.argv[1])
 R = pathlib.Path(__file__).resolve().parent.parent
-W.mkdir(parents=True, exist_ok=True)
+folder = tempfile.TemporaryDirectory()  # deleted when the program ends
+W = pathlib.Path(folder.name)
 TOKEN = secrets.token_hex(32)
 
 

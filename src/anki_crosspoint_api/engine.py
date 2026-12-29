@@ -12,7 +12,7 @@ import shutil
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from anki.collection import Collection
@@ -65,13 +65,12 @@ from .formats import (
 log = logging.getLogger(__name__)
 
 SECONDS_PER_DAY = 86400
-# An answer dated later than this, or older than a year, means the reader's
-# clock was wrong. Replaying it would damage the card's history.
-MAX_FUTURE_SECS = 600
+# An answer older than this means the reader's clock was wrong. Replaying it
+# would damage the card's history.
 MAX_AGE_SECS = 365 * SECONDS_PER_DAY
 SYNC_ATTEMPTS = 3
 MAX_ID_SHIFT_MS = 500
-KEPT_ACTIONS = 5000
+KEPT_RECORDS = 100_000  # several of the longest logs that app.py accepts
 RED_FLAG = 1
 MARKED_TAG = "marked"  # what Anki's "Mark Note" adds
 _TYPED_ANSWER = re.compile(r"\[\[type:(?:nc:)?(cloze:)?([^\]]+)\]\]")
@@ -89,10 +88,6 @@ class ReplayResult:
     outdated: int = 0  # buried on an earlier day, or reviewed in Anki since
     actions: int = 0  # buried, suspended, flagged or marked on the reader
     skipped: int = 0  # the card is gone, or the time cannot be right
-    not_tried: list[Answer] = field(default_factory=list, repr=False)  # the skipped ones that may work later
-
-    def counts(self) -> dict[str, int]:
-        return {name: value for name, value in asdict(self).items() if name != "not_tried"}
 
 
 class Engine:
@@ -111,9 +106,8 @@ class Engine:
                 # A full upload from another device can come in between. The next
                 # attempt downloads that collection and replays onto it.
                 if self._sync(col) in _SYNCED:
-                    self._remember_actions([a for a in answers if a not in result.not_tried])
                     log.info("answers: %s", result)
-                    return result.counts()
+                    return asdict(result)
         raise EngineError("the sync server kept asking for a full sync")
 
     def build_cards(self) -> bytes:
@@ -156,7 +150,7 @@ class Engine:
         if not marker.exists() or marker.read_text() != account:
             for old in self._data_dir.glob("collection.anki2*"):
                 old.unlink()
-            self._forget_actions()
+            self._forget_records()
             marker.write_text(account)
         with self._open(self._path) as col:
             yield col
@@ -174,7 +168,7 @@ class Engine:
             log.info("downloading the whole collection")
             # It may lack what was done here before. If the reader sends that again,
             # doing it twice is better than losing it.
-            self._forget_actions()
+            self._forget_records()
             # This drops local changes, but only answers the reader still has.
             col.close_for_full_sync()
             try:
@@ -192,38 +186,36 @@ class Engine:
         now = time.time()
         today = col._backend.sched_timing_today().next_day_at - SECONDS_PER_DAY
         pending = []
-        done = self._done_actions()
+        done = set(self._done_records())
         newest: dict[int, int] = {}
         for given in answers:
             # The log is in the order of the answers. If the reader's clock was set
             # back between two on one note, the second still counts as the later one.
+            # A time in the future means a fast clock; the answer was given by now.
             note_id = _db(col).scalar("select nid from cards where id = ?", given.card_id) or given.card_id
-            answered_at_ms = max(given.answered_at_ms, newest.get(note_id, 0) + 1)
+            answered_at_ms = max(min(given.answered_at_ms, int(now * 1000)), newest.get(note_id, 0) + 1)
             answer = replace(given, answered_at_ms=answered_at_ms)
-            age = now - answered_at_ms / 1000
-            if self._is_recorded(col, answer) or _action_key(given) in done:
+            if _record_key(given) in done or self._is_recorded(col, answer) or self._is_recorded(col, given):
                 result.already_recorded += 1
                 newest[note_id] = answered_at_ms
-            elif self._is_recorded(col, given):
-                # The record before it was skipped then, and did not move this one.
-                result.already_recorded += 1
-            elif not -MAX_FUTURE_SECS <= age <= MAX_AGE_SECS:
+            elif now - answered_at_ms / 1000 > MAX_AGE_SECS:
                 log.warning("skipped: card %d answered at %d", answer.card_id, answer.answered_at_ms)
                 result.skipped += 1
-                result.not_tried.append(given)
             elif not _db(col).scalar("select 1 from cards where id = ?", answer.card_id):
                 log.warning("skipped: card %d is gone", answer.card_id)
                 result.skipped += 1
-                result.not_tried.append(given)
             elif answer.rating in (RECORD_BURY_CARD, RECORD_BURY_NOTE) and answered_at_ms / 1000 < today:
                 result.outdated += 1  # burying ends with the day it was done on
             else:
                 pending.append(answer)
                 newest[note_id] = answered_at_ms
-        if not pending:
-            return result
-        pending.sort(key=lambda a: a.answered_at_ms)
+        if pending:
+            self._replay_on_a_copy(col, sorted(pending, key=lambda a: a.answered_at_ms), result)
+        # Before the sync: the server may take the changes although its reply is lost.
+        self._remember(answers)
+        return result
 
+    def _replay_on_a_copy(self, col: Collection, pending: Sequence[Answer], result: ReplayResult) -> None:
         backups = self._data_dir / "backups"
         backups.mkdir(exist_ok=True)
         col.create_backup(backup_folder=str(backups), force=True, wait_for_completion=True)
@@ -234,10 +226,9 @@ class Engine:
             with self._copy() as copy:
                 with self._open(copy) as work:
                     self._replay_pending(work, pending, result)
-                os.replace(copy, self._path)
+                _move_safely(copy, self._path)
         finally:
             col.reopen()
-        return result
 
     def _replay_pending(self, col: Collection, pending: Sequence[Answer], result: ReplayResult) -> None:
         today = col._backend.sched_timing_today().next_day_at - SECONDS_PER_DAY
@@ -264,23 +255,39 @@ class Engine:
         replayed = []
         for answer in answers:
             try:
-                if answer.rating > RECORD_SENDING:
-                    if self._act(col, answer):
-                        result.actions += 1
+                with self._newer_dates_kept(col, answer.card_id):
+                    if answer.rating > RECORD_SENDING:
+                        if self._act(col, answer):
+                            result.actions += 1
+                        else:
+                            result.outdated += 1
+                    elif self._schedule_has_moved_on(col, answer):
+                        self._add_to_history(col, answer)
+                        result.history_only += 1
                     else:
-                        result.outdated += 1
-                elif self._schedule_has_moved_on(col, answer):
-                    self._add_to_history(col, answer)
-                    result.history_only += 1
-                else:
-                    self._answer(col, answer)
-                    result.replayed += 1
-                    replayed.append(answer)
+                        self._answer(col, answer)
+                        result.replayed += 1
+                        replayed.append(answer)
             except (InvalidInput, NotFoundError):
                 # Trying again would fail again and block every later answer.
                 log.exception("skipped: card %d answered at %d", answer.card_id, answer.answered_at_ms)
                 result.skipped += 1
         return replayed
+
+    @contextmanager
+    def _newer_dates_kept(self, col: Collection, card_id: int) -> Iterator[None]:
+        """The replay dates a note and its cards to the answer. One that was already
+        changed after that keeps its date, or an older change from a device that has
+        not synced yet would replace it."""
+        note_id = _db(col).scalar("select nid from cards where id = ?", card_id)
+        dates = {
+            "notes": _db(col).all("select id, mod from notes where id = ?", note_id),
+            "cards": _db(col).all("select id, mod from cards where nid = ?", note_id),
+        }
+        yield
+        for table, rows in dates.items():
+            for row_id, mod in rows:
+                _db(col).execute(f"update {table} set mod = ? where id = ? and mod < ?", mod, row_id, mod)
 
     @contextmanager
     def _todays_state_kept(self, col: Collection) -> Iterator[None]:
@@ -416,11 +423,12 @@ class Engine:
                 col.tags.bulk_remove([note_id], MARKED_TAG)
         return True
 
-    # Unlike an answer, an action leaves no trace in Anki's history. Without a list,
-    # sending a log again would undo what was changed in Anki in between.
+    # What was done for the reader's records, so that sending a log again changes
+    # nothing. Answers can also be found in Anki's history, but not actions, nor an
+    # answer whose time had to be changed.
 
-    def _done_actions(self) -> list[str]:
-        path = self._data_dir / "actions.json"
+    def _done_records(self) -> list[str]:
+        path = self._data_dir / "records.json"
         try:
             return [str(key) for key in json.loads(path.read_text())]
         except FileNotFoundError:
@@ -429,20 +437,17 @@ class Engine:
             log.warning("%s is damaged; starting a new one", path)  # must not block every sync
             return []
 
-    def _remember_actions(self, answers: Sequence[Answer]) -> None:
-        keys = [_action_key(answer) for answer in answers if answer.rating > RECORD_SENDING]
-        if not keys:
+    def _remember(self, answers: Sequence[Answer]) -> None:
+        old = self._done_records()
+        done = list(dict.fromkeys([*old, *map(_record_key, answers)]))
+        if len(done) == len(old):
             return
-        done = list(dict.fromkeys([*self._done_actions(), *keys]))[-KEPT_ACTIONS:]
-        new = self._data_dir / "actions.json.new"
-        with new.open("w") as file:
-            file.write(json.dumps(done))
-            file.flush()
-            os.fsync(file.fileno())  # a power cut must not leave it empty
-        new.replace(self._data_dir / "actions.json")
+        new = self._data_dir / "records.json.new"
+        new.write_text(json.dumps(done[-KEPT_RECORDS:]))
+        _move_safely(new, self._data_dir / "records.json")
 
-    def _forget_actions(self) -> None:
-        (self._data_dir / "actions.json").unlink(missing_ok=True)
+    def _forget_records(self) -> None:
+        (self._data_dir / "records.json").unlink(missing_ok=True)
 
     def _taken(self, col: Collection, answer: Answer) -> int:
         return min(answer.taken_ms, col.get_card(CardId(answer.card_id)).time_limit())
@@ -614,7 +619,9 @@ class Engine:
     def _deck(self, col: Collection, deck_id: DeckId, name: str, parent: int | None) -> Deck:
         update = col.decks.get_deck_configs_for_update(deck_id)
         current = update.current_deck
-        config = next(c.config for c in update.all_config if c.config.id == current.config_id).config
+        # A deck can name options that are gone; Anki then uses the defaults.
+        options = {c.config.id: c.config.config for c in update.all_config}
+        config = options.get(current.config_id, update.defaults.config)
         limits = current.limits
         new = limits.new if limits.HasField("new") else config.new_per_day
         reviews = limits.review if limits.HasField("review") else config.reviews_per_day
@@ -640,8 +647,23 @@ class Engine:
 _SYNCED = (SyncCollectionResponse.NO_CHANGES, SyncCollectionResponse.NORMAL_SYNC)
 
 
-def _action_key(answer: Answer) -> str:
+def _record_key(answer: Answer) -> str:
     return f"{answer.card_id} {answer.answered_at_ms} {answer.rating}"
+
+
+def _move_safely(new: Path, path: Path) -> None:
+    """Replaces `path` so that a power cut leaves the old or the new file, whole."""
+    _flush(new)
+    os.replace(new, path)
+    _flush(path.parent)
+
+
+def _flush(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _db(col: Collection) -> DBProxy:

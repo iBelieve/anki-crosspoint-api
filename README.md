@@ -22,8 +22,8 @@ described in crosspoint-reader's
 - Burying, suspending, flagging (in red) and marking on the reader do the same in
   Anki, once each. Burying ends with the day it was done on, as in Anki, and is
   dropped if the card was reviewed in Anki after it.
-- Answers for deleted cards, dated in the future or over a year old are skipped
-  and logged.
+- Answers for deleted cards or over a year old are skipped and logged. One dated in
+  the future, by a fast clock, counts as given now.
 - The service never does a full upload. If the sync server asks for one, the
   sync fails.
 
@@ -95,7 +95,7 @@ The tests run the real Anki engine and sync server with made-up cards. To try a
 copy of a real collection, on this computer only:
 
 ```sh
-uv run python tools/try_collection.py copy.anki2 /tmp/try
+uv run python tools/try_collection.py copy.anki2
 ```
 
 - `native/clockshim.c` changes the clock that Anki sees. Anki works out
