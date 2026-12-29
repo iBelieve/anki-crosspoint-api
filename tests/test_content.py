@@ -86,6 +86,16 @@ def test_layout_drops_lines_without_content():
     assert content.hint == ""
 
 
+def test_a_field_ends_before_the_text_after_it():
+    layout = CardLayout(("{Name}<br><i>{Number}</i>",), ("{Name} ({Number})",))
+    for name in ("<b>N &lt; M</b>", "<div>N &lt; M</div>", "N &lt; M<br>", "<b>N &lt; M<div><br></div>"):
+        content = render_layout(layout, {"Name": name, "Number": "1"}, 0)
+        shown = "<b>N &lt; M</b>" if name.startswith("<b>") else "N &lt; M"
+        assert (content.question, content.answer) == (f"{shown}<br/><i>1</i>", f"{shown} (1)")
+    assert render_layout(layout, {"Name": "N", "Number": ""}, 0).question == "N"
+    assert render_layout(layout, {"Name": "", "Number": "1"}, 0).question == "<i>1</i>"
+
+
 def test_templates_split_at_the_answer_mark():
     content = render_templates("<style>x</style>Q", "Q<hr id=answer>A")
     assert (content.question, content.answer, content.answer_replaces_question) == ("Q", "A", False)

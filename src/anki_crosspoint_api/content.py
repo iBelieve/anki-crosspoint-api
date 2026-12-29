@@ -219,7 +219,8 @@ def _fill(lines: tuple[str, ...], fields: Mapping[str, str]) -> str:
         names = _FIELD.findall(line)
         if names and not any(to_text(fields[name]) for name in names):
             continue
-        out.append(to_markup(_FIELD.sub(lambda match: fields[match[1]], line)))
+        # Each field on its own, so that its line breaks and tags end with it.
+        out.append(to_markup(_FIELD.sub(lambda match: to_markup(fields[match[1]]), line)))
     return PARAGRAPH_BREAK.join(out)
 
 
