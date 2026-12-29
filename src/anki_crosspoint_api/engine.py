@@ -26,6 +26,7 @@ from anki.consts import (
     MODEL_STD,
     QUEUE_TYPE_LRN,
     QUEUE_TYPE_MANUALLY_BURIED,
+    QUEUE_TYPE_NEW,
     QUEUE_TYPE_SIBLING_BURIED,
     QUEUE_TYPE_SUSPENDED,
     REVLOG_CRAM,
@@ -519,6 +520,7 @@ class Engine:
 
         cards: list[Card] = []
         notes: dict[int, int] = {}
+        all_checked = False
         for day in range(self._config.days):
             day_start = first_day_start + day * SECONDS_PER_DAY
             noon = day_start + SECONDS_PER_DAY // 2
@@ -543,6 +545,15 @@ class Engine:
                             else:
                                 found.append(card)
                         if left_out:
+                            col.sched.suspend_cards(left_out)
+                        if left_out and not all_checked:
+                            # The queue only has a day's worth of new cards. Look at all
+                            # the others now, instead of a few in each round.
+                            all_checked = True
+                            for card_id in self._new_cards(col, roots):
+                                states = col._backend.get_scheduling_states(card_id)
+                                if not self._card(col, card_id, states, day, day_start, deck_index, notes):
+                                    left_out.append(card_id)
                             col.sched.suspend_cards(left_out)
                     cards += found
                     # Out of the way, so that the next day brings the next cards.
@@ -577,6 +588,10 @@ class Engine:
         except DBError as error:
             raise EngineError("Anki cannot read one of the cards; use Check Database in Anki") from error
         return [(q.card.id, q.states) for q in queued.cards]
+
+    def _new_cards(self, col: Collection, roots: Sequence[DeckId]) -> list[CardId]:
+        decks = [deck_id for root in roots for deck_id in col.decks.deck_and_child_ids(root)]
+        return _db(col).list(f"select id from cards where queue = {QUEUE_TYPE_NEW} and did in {_id_list(decks)}")
 
     def _later_today(self, col: Collection, root: DeckId, seen: set[int]) -> list[tuple[int, SchedulingStates]]:
         """Learning cards due later today, which Anki's queue leaves out until then."""
