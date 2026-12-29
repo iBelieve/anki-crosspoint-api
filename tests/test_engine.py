@@ -136,7 +136,14 @@ def test_late_answers_match_the_same_answers_given_in_anki(desktop, make_engine,
     given += [(card, 1 + i % 4, now - DAY + i * 10) for i, card in enumerate(cards)]
 
     result = make_engine().replay_answers([answer(*g) for g in given])
-    assert result == {"replayed": len(given), "already_recorded": 0, "history_only": 0, "actions": 0, "skipped": 0}
+    assert result == {
+        "replayed": len(given),
+        "already_recorded": 0,
+        "history_only": 0,
+        "outdated": 0,
+        "actions": 0,
+        "skipped": 0,
+    }
 
     # The same answers, given on time in Anki on a copy without the reader.
     desktop.col.close()
@@ -203,7 +210,14 @@ def test_impossible_answers_are_skipped(desktop, make_engine):
     now = time.time()
     answers = [answer(card, 3, now + DAY), answer(card, 3, 1000), answer(12345, 3, now - 60)]
     result = make_engine().replay_answers(answers)
-    assert result == {"replayed": 0, "already_recorded": 0, "history_only": 0, "actions": 0, "skipped": 3}
+    assert result == {
+        "replayed": 0,
+        "already_recorded": 0,
+        "history_only": 0,
+        "outdated": 0,
+        "actions": 0,
+        "skipped": 3,
+    }
     desktop.sync()
     assert desktop.history(card) == before
 
@@ -438,8 +452,8 @@ def test_burying_and_suspending_reach_anki(desktop, make_engine, kind, queues):
     pair = add_pair(desktop)
     desktop.sync(upload=True)
     given = [answer(pair[0], kind, max(time.time() - 5, day_start(desktop) + 1))]
-    for _ in range(2):  # sending them again changes nothing
-        assert make_engine().replay_answers(given)["actions"] == 1
+    for counted in ("actions", "already_recorded"):  # sending them again changes nothing
+        assert make_engine().replay_answers(given)[counted] == 1
         desktop.sync()
         assert [desktop.schedule(card)[1] for card in pair] == queues
         assert desktop.history(pair[0]) == []
@@ -465,6 +479,100 @@ def test_a_card_answered_and_then_suspended_keeps_the_answer(desktop, make_engin
     desktop.sync()
     assert desktop.schedule(card)[1] == -1
     assert len(desktop.history(card)) == 4
+
+
+def just_now(desktop):
+    return max(time.time() - 60, day_start(desktop) + 1)
+
+
+def test_sending_an_action_again_does_not_undo_a_later_change(desktop, make_engine):
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    at = just_now(desktop)
+    given = [answer(card, kind, at + i) for i, kind in enumerate([f.RECORD_SUSPEND_CARD, f.RECORD_UNFLAG_CARD])]
+    make_engine().replay_answers(given)
+    desktop.sync()
+    desktop.col.sched.unsuspend_cards([card])
+    desktop.col.set_user_flag_for_cards(3, [card])
+    desktop.sync()
+    assert make_engine().replay_answers(given)["already_recorded"] == 2
+    desktop.sync()
+    assert desktop.schedule(card)[1] == 0
+    assert desktop.col.get_card(card).user_flag() == 3
+
+
+def test_actions_older_than_a_change_in_anki_are_dropped(desktop, make_engine):
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    at = just_now(desktop)
+    desktop.answer(card, 1, at + 20)
+    note = desktop.col.get_card(card).note()
+    note["Back"] = "changed"
+    desktop.col.update_note(note)
+    desktop.sync()
+    kinds = [f.RECORD_BURY_CARD, f.RECORD_SUSPEND_NOTE, f.RECORD_MARK_NOTE]
+    result = make_engine().replay_answers([answer(card, kind, at + i) for i, kind in enumerate(kinds)])
+    assert (result["outdated"], result["actions"]) == (3, 0)
+    desktop.sync()
+    assert desktop.schedule(card)[1] == 1
+    assert not desktop.col.get_card(card).note().has_tag("marked")
+
+
+def test_late_records_leave_the_dates_of_other_cards_alone(desktop, make_engine):
+    config = set_limits(desktop, 20)
+    config["new"]["bury"] = True
+    desktop.col.decks.update_config(config)
+    first, second = add_pair(desktop)
+    other = desktop.add("n", days_ago=3)
+    desktop.sync(upload=True)
+    before = {c: desktop.col.get_card(c).mod for c in (second, other)}
+    yesterday = time.time() - DAY
+    make_engine().replay_answers([answer(first, 4, yesterday), answer(other, f.RECORD_BURY_NOTE, yesterday)])
+    desktop.sync()
+    assert {c: desktop.col.get_card(c).mod for c in (second, other)} == before
+
+
+def test_a_buried_learning_card_comes_back_with_its_day(desktop, make_engine):
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    at = just_now(desktop)
+    make_engine().replay_answers([answer(card, 3, at), answer(card, f.RECORD_BURY_CARD, at + 5)])
+    _, cards = read_cards(make_engine(days=2).build_cards())
+    assert [(c["id"], c["day"], c["due_at"]) for c in cards] == [(card, 1, 0)]
+
+
+def test_burying_survives_newer_settings_on_the_server(desktop, make_engine):
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    make_engine().build_cards()
+    at = just_now(desktop)
+    # As a device does that has been open since yesterday.
+    desktop.col.set_config("lastUnburied", desktop.col._backend.sched_timing_today().days_elapsed - 1)
+    desktop.sync()
+    make_engine().replay_answers([answer(card, f.RECORD_BURY_CARD, at)])
+    _, cards = read_cards(make_engine(days=2).build_cards())
+    assert [c["day"] for c in cards] == [1]
+
+
+def test_actions_on_siblings_keep_their_order_when_the_clock_was_set_back(desktop, make_engine):
+    first, second = add_pair(desktop)
+    desktop.sync(upload=True)
+    at = just_now(desktop)
+    make_engine().replay_answers([answer(first, f.RECORD_MARK_NOTE, at + 30), answer(second, f.RECORD_UNMARK_NOTE, at)])
+    desktop.sync()
+    assert not desktop.col.get_card(first).note().has_tag("marked")
+
+
+def test_custom_study_raises_the_first_days_limit(desktop, make_engine):
+    for i in range(10):
+        desktop.add(f"n{i}", days_ago=3)
+    set_limits(desktop, 2)
+    verses = desktop.col.decks.id("Memory::Verses")
+    desktop.col._backend.extend_limits(deck_id=verses, new_delta=5, review_delta=3)
+    desktop.sync(upload=True)
+    decks, cards = read_cards(make_engine(decks=("Memory::Verses",)).build_cards())
+    assert sum(c["day"] == 0 for c in cards) == 7
+    assert [deck[2:] for deck in decks] == [(2, 200, 7, 203)]
 
 
 def test_flags_and_marks_go_both_ways(desktop, make_engine):

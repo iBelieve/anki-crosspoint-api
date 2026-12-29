@@ -20,8 +20,8 @@ described in crosspoint-reader's
 - If Anki has a later review of a card, or the card is suspended, the reader's
   answer is added to its history and the schedule stays as it is.
 - Burying, suspending, flagging (in red) and marking on the reader do the same in
-  Anki.
-  Burying ends with the day it was done on, as in Anki.
+  Anki, unless the card or note was changed in Anki after that. Burying ends
+  with the day it was done on, as in Anki.
 - Answers for deleted cards, dated in the future or over a year old are skipped
   and logged.
 - The service never does a full upload. If the sync server asks for one, the
@@ -34,7 +34,7 @@ other than 200 and a JSON body with `error`.
 
 | Call | Body | Result |
 |---|---|---|
-| `POST /api/v1/answers` | the reader's answer log | counts as JSON: `received`, `damaged`, `replayed`, `already_recorded`, `history_only`, `actions`, `skipped` |
+| `POST /api/v1/answers` | the reader's answer log | counts as JSON: `received`, `damaged`, `replayed`, `already_recorded`, `history_only`, `outdated`, `actions`, `skipped` |
 | `GET /api/v1/cards` | | a new card file |
 
 After a 200 the reader may delete the answers it sent. `GET /healthz` needs no

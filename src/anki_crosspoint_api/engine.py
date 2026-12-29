@@ -3,6 +3,7 @@
 Runs in a worker process of its own, because it changes the process's clock.
 """
 
+import json
 import logging
 import os
 import re
@@ -70,6 +71,7 @@ MAX_FUTURE_SECS = 600
 MAX_AGE_SECS = 365 * SECONDS_PER_DAY
 SYNC_ATTEMPTS = 3
 MAX_ID_SHIFT_MS = 500
+KEPT_ACTIONS = 5000
 RED_FLAG = 1
 MARKED_TAG = "marked"  # what Anki's "Mark Note" adds
 _TYPED_ANSWER = re.compile(r"\[\[type:(?:nc:)?(cloze:)?([^\]]+)\]\]")
@@ -82,8 +84,9 @@ class EngineError(Exception):
 @dataclass
 class ReplayResult:
     replayed: int = 0
-    already_recorded: int = 0
+    already_recorded: int = 0  # by an earlier upload of the same log
     history_only: int = 0  # reviewed again in Anki since, or suspended
+    outdated: int = 0  # actions on a card or note that Anki changed since
     actions: int = 0  # buried, suspended, flagged or marked on the reader
     skipped: int = 0  # the card is gone, or the time cannot be right
 
@@ -104,6 +107,7 @@ class Engine:
                 # A full upload from another device can come in between. The next
                 # attempt downloads that collection and replays onto it.
                 if self._sync(col) in _SYNCED:
+                    self._remember_actions(answers)
                     log.info("answers: %s", result)
                     return asdict(result)
         raise EngineError("the sync server kept asking for a full sync")
@@ -178,26 +182,31 @@ class Engine:
     def _replay(self, col: Collection, answers: Sequence[Answer]) -> ReplayResult:
         result = ReplayResult()
         now = time.time()
+        today = col._backend.sched_timing_today().next_day_at - SECONDS_PER_DAY
         pending = []
+        done = self._done_actions()
         newest: dict[int, int] = {}
         for given in answers:
             # The log is in the order of the answers. If the reader's clock was set
-            # back between two on one card, the second still counts as the later one.
-            answered_at_ms = max(given.answered_at_ms, newest.get(given.card_id, 0) + 1)
+            # back between two on one note, the second still counts as the later one.
+            note_id = _db(col).scalar("select nid from cards where id = ?", given.card_id) or given.card_id
+            answered_at_ms = max(given.answered_at_ms, newest.get(note_id, 0) + 1)
             answer = replace(given, answered_at_ms=answered_at_ms)
             age = now - answered_at_ms / 1000
-            if self._is_recorded(col, answer):
+            if self._is_recorded(col, answer) or _action_key(given) in done:
                 result.already_recorded += 1
-                newest[answer.card_id] = answered_at_ms
+                newest[note_id] = answered_at_ms
             elif not -MAX_FUTURE_SECS <= age <= MAX_AGE_SECS:
                 log.warning("skipped: card %d answered at %d", answer.card_id, answer.answered_at_ms)
                 result.skipped += 1
             elif not _db(col).scalar("select 1 from cards where id = ?", answer.card_id):
                 log.warning("skipped: card %d is gone", answer.card_id)
                 result.skipped += 1
+            elif answer.rating in (RECORD_BURY_CARD, RECORD_BURY_NOTE) and answered_at_ms / 1000 < today:
+                result.outdated += 1  # burying ends with the day it was done on
             else:
                 pending.append(answer)
-                newest[answer.card_id] = answered_at_ms
+                newest[note_id] = answered_at_ms
         if not pending:
             return result
         pending.sort(key=lambda a: a.answered_at_ms)
@@ -233,6 +242,9 @@ class Engine:
                 # save() would ignore a deck without other changes.
                 deck["mod"], deck["usn"] = before[deck["id"]] + 1, -1
                 col.decks.update(deck, preserve_usn=True)
+        # Sync compares this time to see whether there is anything to send and whose
+        # settings are newer. The replay dated it to the answers.
+        _db(col).execute("update col set mod = ?", int(time.time() * 1000))
 
     def _replay_each(self, col: Collection, answers: Sequence[Answer], result: ReplayResult) -> list[Answer]:
         """Returns the answers that changed a schedule."""
@@ -240,8 +252,10 @@ class Engine:
         for answer in answers:
             try:
                 if answer.rating > RECORD_SENDING:
-                    self._act(col, answer)
-                    result.actions += 1
+                    if self._act(col, answer):
+                        result.actions += 1
+                    else:
+                        result.outdated += 1
                 elif self._schedule_has_moved_on(col, answer):
                     self._add_to_history(col, answer)
                     result.history_only += 1
@@ -260,6 +274,7 @@ class Engine:
         """For answers from earlier days: they reset the decks' daily counts and
         bury siblings, which by now would have come back."""
         decks = col.decks.all()
+        cards = {row[0]: row[1:] for row in _db(col).all("select id, queue, mod, usn from cards")}
         buried = set(self._buried(col))
         # Anki remembers which day it is until that day ends, so it would not
         # notice the clock going back.
@@ -271,8 +286,16 @@ class Engine:
                 # With its old date, so that newer counts from a device that has
                 # not synced yet still win.
                 col.decks.update(deck, preserve_usn=True)
-        if newly_buried := [card_id for card_id in self._buried(col) if card_id not in buried]:
-            col.sched.unbury_cards(newly_buried)
+        # Siblings of the answered cards. With their old dates too, so that a review
+        # on a device that has not synced yet still wins.
+        newly_buried = [card_id for card_id in self._buried(col) if card_id not in buried]
+        for card_id in newly_buried:
+            changed_at = _db(col).scalar("select mod from cards where id = ?", card_id)
+            col.sched.unbury_cards([card_id])
+            queue, mod, usn = cards[card_id]
+            if _db(col).scalar("select 1 from revlog where cid = ? and usn = -1", card_id):
+                queue, mod, usn = col.get_card(card_id).queue, changed_at, -1  # answered as well
+            _db(col).execute("update cards set queue = ?, mod = ?, usn = ? where id = ?", queue, mod, usn, card_id)
 
     def _buried(self, col: Collection) -> list[CardId]:
         return _db(col).list(
@@ -346,24 +369,53 @@ class Engine:
                 )
             )
 
-    def _act(self, col: Collection, answer: Answer) -> None:
-        """Does what Anki's own command of that name does. Burying ends with the day
-        it was done on; for an earlier day, _todays_state_kept() ends it."""
+    def _act(self, col: Collection, answer: Answer) -> bool:
+        """Does what Anki's own command of that name does. False if that is outdated."""
+        kind, at = answer.rating, answer.answered_at_ms / 1000
         card = col.get_card(CardId(answer.card_id))
         note = card.note()
-        # Dated to when it was done, so that a later change on another device wins.
-        with self._clock.at(answer.answered_at_ms / 1000):
-            kind = answer.rating
+        if kind in (RECORD_BURY_NOTE, RECORD_SUSPEND_NOTE):
+            cards = [col.get_card(card_id) for card_id in note.card_ids()]
+        else:
+            cards = [card]
+        unchanged = [c.id for c in cards if c.mod <= at]
+        # Dated to when it was done, so that a later change on a device that has not
+        # synced yet wins.
+        with self._clock.at(at):
             if kind in (RECORD_BURY_CARD, RECORD_BURY_NOTE):
-                col.sched.bury_cards([card.id] if kind == RECORD_BURY_CARD else note.card_ids())
+                if not unchanged:
+                    return False
+                col.sched.bury_cards(unchanged)
             elif kind in (RECORD_SUSPEND_CARD, RECORD_SUSPEND_NOTE):
-                col.sched.suspend_cards([card.id] if kind == RECORD_SUSPEND_CARD else note.card_ids())
+                if not unchanged:
+                    return False
+                col.sched.suspend_cards(unchanged)
             elif kind in (RECORD_FLAG_CARD, RECORD_UNFLAG_CARD):
+                # Anki does not date flags, so a newer one cannot be noticed.
                 col.set_user_flag_for_cards(RED_FLAG if kind == RECORD_FLAG_CARD else 0, [card.id])
+            elif note.mod > at:
+                return False
             elif kind == RECORD_MARK_NOTE:
                 col.tags.bulk_add([note.id], MARKED_TAG)
             elif kind == RECORD_UNMARK_NOTE:
                 col.tags.bulk_remove([note.id], MARKED_TAG)
+        return True
+
+    # Unlike an answer, an action leaves no trace in Anki's history. Without a list,
+    # sending a log again would undo what was changed in Anki in between.
+
+    def _done_actions(self) -> list[str]:
+        path = self._data_dir / "actions.json"
+        return json.loads(path.read_text()) if path.exists() else []
+
+    def _remember_actions(self, answers: Sequence[Answer]) -> None:
+        keys = [_action_key(answer) for answer in answers if answer.rating > RECORD_SENDING]
+        if not keys:
+            return
+        done = list(dict.fromkeys([*self._done_actions(), *keys]))[-KEPT_ACTIONS:]
+        new = self._data_dir / "actions.json.new"
+        new.write_text(json.dumps(done))
+        new.replace(self._data_dir / "actions.json")
 
     def _taken(self, col: Collection, answer: Answer) -> int:
         return min(answer.taken_ms, col.get_card(CardId(answer.card_id)).time_limit())
@@ -388,8 +440,6 @@ class Engine:
             self._taken(col, answer),
             REVLOG_REV if interval > 0 else REVLOG_LRN,
         )
-        # Without this, sync sees two equal collections and sends nothing.
-        _db(col).execute("update col set mod = ?", int(time.time() * 1000))
 
     # Choosing cards
 
@@ -408,7 +458,8 @@ class Engine:
         cards: list[Card] = []
         notes: dict[int, int] = {}
         for day in range(self._config.days):
-            noon = first_day_start + day * SECONDS_PER_DAY + SECONDS_PER_DAY // 2
+            day_start = first_day_start + day * SECONDS_PER_DAY
+            noon = day_start + SECONDS_PER_DAY // 2
             with self._clock.at(now if day == 0 else noon):
                 # Brings back what was buried until this day.
                 col._backend.sched_timing_today()
@@ -417,7 +468,7 @@ class Engine:
                     if day == 0:
                         chosen += self._later_today(col, root, {card_id for card_id, _ in chosen})
                     for card_id, states in chosen:
-                        card = self._card(col, card_id, states, day, deck_index, notes)
+                        card = self._card(col, card_id, states, day, day_start, deck_index, notes)
                         if text_fits(card):
                             cards.append(card)
                         else:
@@ -460,6 +511,7 @@ class Engine:
         card_id: int,
         states: SchedulingStates,
         day: int,
+        day_start: int,
         deck_index: dict[int, int],
         notes: dict[int, int],
     ) -> Card:
@@ -478,7 +530,7 @@ class Engine:
             answer_replaces_question=content.answer_replaces_question,
             next=[_interval(state) for state in _next_states(states)],
             labels=[_clean_label(label) for label in col._backend.describe_next_states(states)],
-            due_at=card.due if card.queue == QUEUE_TYPE_LRN else 0,
+            due_at=card.due if card.queue == QUEUE_TYPE_LRN and (day == 0 or card.due >= day_start) else 0,
             steps_left=card.left % 1000,
             # Anki's note ids do not fit; a number per note is enough to match siblings.
             note=notes.setdefault(card.nid, len(notes)) & 0xFFFF,
@@ -539,19 +591,30 @@ class Engine:
         limits = current.limits
         new = limits.new if limits.HasField("new") else config.new_per_day
         reviews = limits.review if limits.HasField("review") else config.reviews_per_day
+        # Custom Study raises today's limits by lowering the counts below zero.
+        today = col._backend.sched_timing_today().days_elapsed
+        deck = col.decks.get(deck_id)
+        assert deck is not None
+        extra_new, extra_reviews = (
+            max(0, -done) if counted_on == today else 0 for counted_on, done in (deck["newToday"], deck["revToday"])
+        )
         return Deck(
             name=name.rsplit("::", 1)[-1],
             parent=parent,
             new_per_day=new,
             reviews_per_day=reviews,
-            new_first_day=limits.new_today if limits.new_today_active else new,
-            reviews_first_day=limits.review_today if limits.review_today_active else reviews,
+            new_first_day=(limits.new_today if limits.new_today_active else new) + extra_new,
+            reviews_first_day=(limits.review_today if limits.review_today_active else reviews) + extra_reviews,
             learn_steps=[round(minutes * 60) for minutes in config.learn_steps],
             relearn_steps=[round(minutes * 60) for minutes in config.relearn_steps],
         )
 
 
 _SYNCED = (SyncCollectionResponse.NO_CHANGES, SyncCollectionResponse.NORMAL_SYNC)
+
+
+def _action_key(answer: Answer) -> str:
+    return f"{answer.card_id} {answer.answered_at_ms} {answer.rating}"
 
 
 def _db(col: Collection) -> DBProxy:
