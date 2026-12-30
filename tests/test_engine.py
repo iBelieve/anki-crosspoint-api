@@ -183,6 +183,31 @@ def test_trying_the_coming_answers_changes_nothing_else(desktop, make_engine, mo
     assert read_cards(make_engine().build_cards()) == read_cards(data)
 
 
+@pytest.mark.parametrize("steps", [[10.0, 1440.0], [1.0] * 7])
+def test_no_days_for_steps_that_the_trial_or_the_reader_cannot_follow(desktop, make_engine, steps):
+    config = set_limits(desktop, 20)
+    config["new"]["delays"] = steps
+    desktop.col.decks.update_config(config)
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    assert read_repeats(make_engine().build_cards()) == {card: [(0, 0)] * 4}
+
+
+def test_steps_taken_away_since_are_not_tried(desktop, make_engine):
+    config = set_limits(desktop, 20)
+    config["new"]["delays"] = [1.0, 10.0, 60.0]
+    desktop.col.decks.update_config(config)
+    cards = [desktop.add(str(i), days_ago=3) for i in range(2)]
+    desktop.answer(cards[0], 1, just_now(desktop))
+    config["new"]["delays"] = [10.0]
+    desktop.col.decks.update_config(config)
+    desktop.sync(upload=True)
+    data = make_engine().build_cards()
+    after_good = {card["id"]: card["next"][2] for card in read_cards(data)[1]}
+    assert after_good[cards[0]] > 0
+    assert read_repeats(data)[cards[0]][0][0] == after_good[cards[0]]
+
+
 def test_a_refused_trial_answer_only_hides_the_days(desktop, make_engine, monkeypatch):
     card = review_card(desktop, "r", days_ago=60)
     desktop.sync(upload=True)

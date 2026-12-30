@@ -22,6 +22,7 @@ from anki import hooks
 from anki.cards import Card as AnkiCard
 from anki.cards import CardId
 from anki.consts import (
+    CARD_TYPE_LRN,
     CARD_TYPE_NEW,
     CARD_TYPE_REV,
     MODEL_STD,
@@ -52,6 +53,7 @@ from .content import Content, render_layout, render_templates
 from .formats import (
     MAX_CARDS,
     MAX_DECKS,
+    MAX_STEPS,
     RECORD_BURY_CARD,
     RECORD_BURY_NOTE,
     RECORD_FLAG_CARD,
@@ -707,8 +709,13 @@ class Engine:
         content = self._content(card)
         chosen.queues.setdefault(card_id, card.queue)
         config = col.decks.config_dict_for_deck_id(card.did)
-        steps_left = len(config["new"]["delays"]) if card.type == CARD_TYPE_NEW else card.left % 1000
-        leech, repeats = self._outlook(col, card, states, steps_left)
+        steps = config["new" if card.type in (CARD_TYPE_NEW, CARD_TYPE_LRN) else "lapse"]["delays"]
+        leech, repeats = self._outlook(
+            col, card, states, len(steps) if card.type == CARD_TYPE_NEW else card.left % 1000
+        )
+        # The trial answers all come at once, and the reader knows only so many steps.
+        if len(steps) > MAX_STEPS or any(minutes * 60 >= SECONDS_PER_DAY for minutes in steps):
+            repeats = []
         return Card(
             card_id=card_id,
             deck=chosen.deck_index[card.did],
@@ -770,6 +777,8 @@ class Engine:
                             break  # there are no steps
                         steps_left = now.left % 1000
                     for _ in range(steps_left - 1):
+                        if _interval(states.good) >= 0:
+                            break  # the deck has fewer steps now
                         states = answer(3)
                     repeats.append((max(0, _interval(states.good)), max(0, _interval(states.easy))))
                 finally:
