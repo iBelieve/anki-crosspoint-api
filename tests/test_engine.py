@@ -5,6 +5,7 @@ import sqlite3
 import struct
 import time
 from types import SimpleNamespace
+from unittest.mock import ANY
 
 import pytest
 from anki.collection import Collection
@@ -12,6 +13,7 @@ from anki.errors import DBError, InvalidInput
 from anki.sync_pb2 import SyncCollectionResponse
 from conftest import PASSWORD, USER
 
+from anki_crosspoint_api import engine as engine_module
 from anki_crosspoint_api import formats as f
 from anki_crosspoint_api.config import CardLayout, Config, HintRule, SyncServer
 from anki_crosspoint_api.engine import Engine, EngineError, _next_states
@@ -126,6 +128,164 @@ def read_cards(data):
             }
         )  # fmt: skip
     return decks, cards
+
+
+def read_repeats(data):
+    """By card id: the days after Good and Easy, for 0 to 3 times Again before."""
+    deck_count, card_count, offset = *struct.unpack_from("<HI", data, 6), *struct.unpack_from("<I", data, 44)
+    cards_at = 64 + 68 * deck_count
+    table = struct.iter_unpack("<8H", data[cards_at + 96 * card_count + offset :])
+    ids = [CARD.unpack_from(data, cards_at + 96 * i)[0] for i in range(card_count)]
+    return {card_id: list(zip(row[::2], row[1::2], strict=True)) for card_id, row in zip(ids, table, strict=True)}
+
+
+@pytest.mark.parametrize("fsrs", [True, False])
+@pytest.mark.parametrize("kind", ["review", "new"])
+def test_the_days_after_a_miss_are_those_of_anki(desktop, make_engine, clock, kind, fsrs):
+    col = desktop.col
+    col.set_config("fsrs", fsrs)
+    cards = [
+        review_card(desktop, str(i), days_ago=60) if kind == "review" else desktop.add(str(i), days_ago=3)
+        for i in range(4)
+    ]
+    desktop.sync(upload=True)
+    repeats = read_repeats(make_engine().build_cards())
+    # The learning steps are 1 and 10 minutes, and there is one of 10 minutes after a miss.
+    goods = 0 if kind == "review" else 1
+    start = day_start(desktop) + 3600
+    for misses, card in enumerate(cards):
+        for i in range(misses):
+            desktop.answer(card, 1, start + i * 660)
+        for i in range(goods):
+            desktop.answer(card, 3, start + (misses + i) * 660)
+        with clock.at(start + 3000):
+            states = col._backend.get_scheduling_states(card)
+        shown = states.good.normal.review.scheduled_days, states.easy.normal.review.scheduled_days
+        assert shown[0] > 0
+        assert repeats[card][misses] == shown
+
+
+def test_trying_the_coming_answers_changes_nothing_else(desktop, make_engine, monkeypatch):
+    col = desktop.col
+    set_limits(desktop, 3, reviews=4)
+    config = col.decks.config_dict_for_deck_id(col.decks.id("Memory"))
+    config["new"]["bury"] = config["rev"]["bury"] = True
+    config["lapse"]["leechFails"] = 1
+    col.decks.update_config(config)
+    for i in range(8):
+        review_card(desktop, f"r{i}")
+        note = col.new_note(col.models.by_name("Basic (and reversed card)"))
+        note["Front"], note["Back"] = f"text {i}", f"reference {i}"
+        col.add_note(note, col.decks.id("Memory::Verses"))
+    desktop.sync(upload=True)
+    data = make_engine().build_cards()
+    assert any(pair[0] for row in read_repeats(data).values() for pair in row)
+    monkeypatch.setattr(Engine, "_repeats", lambda *_: [])
+    assert read_cards(make_engine().build_cards()) == read_cards(data)
+
+
+@pytest.mark.parametrize("steps", [[10.0, 1440.0], [1.0] * 7])
+def test_no_days_for_steps_that_the_trial_or_the_reader_cannot_follow(desktop, make_engine, steps):
+    config = set_limits(desktop, 20)
+    config["new"]["delays"] = steps
+    desktop.col.decks.update_config(config)
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    assert read_repeats(make_engine().build_cards()) == {card: [(0, 0)] * 4}
+
+
+def test_steps_taken_away_since_are_not_tried(desktop, make_engine):
+    config = set_limits(desktop, 20)
+    config["new"]["delays"] = [1.0, 10.0, 60.0]
+    desktop.col.decks.update_config(config)
+    cards = [desktop.add(str(i), days_ago=3) for i in range(2)]
+    desktop.answer(cards[0], 1, just_now(desktop))
+    config["new"]["delays"] = [10.0]
+    desktop.col.decks.update_config(config)
+    desktop.sync(upload=True)
+    data = make_engine().build_cards()
+    after_good = {card["id"]: card["next"][2] for card in read_cards(data)[1]}
+    assert after_good[cards[0]] > 0
+    assert read_repeats(data)[cards[0]][0][0] == after_good[cards[0]]
+
+
+@pytest.mark.parametrize("steps", [[10.0], []])
+def test_a_leech_is_told_beside_a_damaged_sibling(desktop, make_engine, steps):
+    config = set_limits(desktop, 20)
+    config["lapse"]["delays"] = steps
+    config["rev"]["bury"], config["lapse"]["leechFails"], config["lapse"]["leechAction"] = True, 4, 0
+    desktop.col.decks.update_config(config)
+    first, second = add_pair(desktop)
+    desktop.col.set_deck([second], desktop.col.decks.id("Other"))
+    desktop.col.sched.set_due_date([first, second], "0")
+    desktop.col.db.execute("update cards set lapses = 3 where id = ?", first)
+    desktop.sync(upload=True)
+    engine = make_engine()
+    engine.build_cards()
+    with sqlite3.connect(engine._path) as db:
+        db.execute("update cards set ivl = -5 where id = ?", (second,))
+    assert [card["flags"] for card in read_cards(engine.build_cards())[1]] == [f.FLAG_SUSPENDED_BY_AGAIN]
+
+
+def test_a_refused_trial_answer_only_hides_the_days(desktop, make_engine, monkeypatch):
+    card = review_card(desktop, "r", days_ago=60)
+    desktop.sync(upload=True)
+
+    def refuse(*_):
+        raise InvalidInput("card was modified", None, None, None)
+
+    monkeypatch.setattr("anki._backend.RustBackend.answer_card", refuse)
+    assert read_repeats(make_engine().build_cards()) == {card: [ANY] + [(0, 0)] * 3}
+
+
+@pytest.mark.parametrize("suspends", [True, False])
+def test_the_reader_learns_which_miss_makes_a_leech(desktop, make_engine, suspends):
+    config = set_limits(desktop, 20)
+    config["lapse"]["leechFails"], config["lapse"]["leechAction"] = 4, 0 if suspends else 1
+    desktop.col.decks.update_config(config)
+    leech, other = review_card(desktop, "l", days_ago=60), review_card(desktop, "o", days_ago=60)
+    desktop.col.db.execute("update cards set lapses = 3 where id = ?", leech)
+    desktop.sync(upload=True)
+    data = make_engine().build_cards()
+    flags = {card["id"]: card["flags"] & f.FLAG_SUSPENDED_BY_AGAIN for card in read_cards(data)[1]}
+    assert flags == {leech: f.FLAG_SUSPENDED_BY_AGAIN * suspends, other: 0}
+    assert (read_repeats(data)[leech][1] == (0, 0)) == suspends
+    make_engine().replay_answers([answer(leech, 1, just_now(desktop))])
+    desktop.sync()
+    assert (desktop.schedule(leech)[1] == -1) == suspends
+
+
+@pytest.mark.parametrize("steps", [[], [10.0]])
+def test_an_interval_after_the_steps_can_be_unknown(desktop, make_engine, steps):
+    """Without steps left, FSRS can bring a card back on the same day."""
+    config = set_limits(desktop, 20)
+    config["new"]["delays"] = steps
+    desktop.col.decks.update_config(config)
+    desktop.col.set_config("fsrsShortTermWithStepsEnabled", True)
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    data = make_engine().build_cards()
+    after_good = read_cards(data)[1][0]["next"][2]
+    assert read_repeats(data)[card][0][0] == max(0, after_good)
+
+
+def test_a_damaged_sibling_only_hides_the_days(desktop, make_engine, caplog):
+    """The first answer does not touch it, but the next one, on a learning card, would bury it."""
+    config = set_limits(desktop, 20)
+    config["new"]["bury"], config["rev"]["bury"] = False, True
+    desktop.col.decks.update_config(config)
+    first, second = add_pair(desktop)
+    desktop.col.set_deck([second], desktop.col.decks.id("Other"))
+    desktop.col.sched.set_due_date([second], "0")
+    desktop.sync(upload=True)
+    engine = make_engine()
+    engine.build_cards()
+    with sqlite3.connect(engine._path) as db:
+        db.execute("update cards set ivl = -5 where id = ?", (second,))
+    data = engine.build_cards()
+    assert "cannot tell what follows a miss" in caplog.text
+    assert list(read_repeats(data)) == [first]
+    assert read_repeats(data)[first][2:] == [(0, 0), (0, 0)]
 
 
 # Answers
@@ -728,6 +888,18 @@ def test_a_deck_with_missing_options_uses_the_defaults(desktop, make_engine):
     assert len(read_cards(make_engine().build_cards())[1]) == 1
 
 
+def test_the_defaults_for_missing_options_also_hold_after_a_miss(desktop, make_engine):
+    config = set_limits(desktop, 20)
+    config["new"]["delays"] = [1440.0]  # Anki's own defaults have 1 and 10 minutes
+    desktop.col.decks.update_config(config)
+    card = desktop.add("a", days_ago=3)
+    deck = desktop.col.decks.get(desktop.col.decks.id("Memory::Verses"))
+    deck["conf"] = 12345
+    desktop.col.decks.update_dict(deck)
+    desktop.sync(upload=True)
+    assert all(good > 0 and easy > 0 for good, easy in read_repeats(make_engine().build_cards())[card])
+
+
 def test_a_fast_clock_with_answers_to_several_cards(desktop, make_engine):
     x, y, z = (desktop.add(front, days_ago=3) for front in "xyz")
     desktop.sync(upload=True)
@@ -1210,6 +1382,69 @@ def test_limits_from_the_top_hold_for_subdecks_too(desktop, make_engine):
     desktop.sync(upload=True)
     _, cards = read_cards(make_engine().build_cards())
     assert sum(c["day"] == 0 for c in cards) == 2
+
+
+def test_cards_over_the_limit_are_left_out_untried(desktop, make_engine, monkeypatch):
+    monkeypatch.setattr("anki_crosspoint_api.engine.MAX_CARDS", 5)
+    tried = []
+    repeats = Engine._repeats
+    monkeypatch.setattr(Engine, "_repeats", lambda *args: tried.append(1) or repeats(*args))
+    set_limits(desktop, 3)
+    for i in range(9):
+        desktop.add(str(i), days_ago=3)
+    desktop.sync(upload=True)
+    _, cards = read_cards(make_engine().build_cards())
+    assert [c["day"] for c in cards] == [0, 0, 0, 1, 1]
+    assert len(tried) == 5
+
+
+def test_a_card_left_out_still_counts_for_the_subdecks(desktop, make_engine, monkeypatch):
+    config = set_limits(desktop, 3)
+    config["new"]["bury"] = True
+    desktop.col.decks.update_config(config)
+    for name in "012":
+        desktop.add(name, deck="Memory::A")
+    first, second = add_pair(desktop)
+    desktop.col.set_deck([first], desktop.col.decks.id("Memory::A"))
+    desktop.col.set_deck([second], desktop.col.decks.id("Memory::B"))
+    other = desktop.add("y", deck="Memory::B")
+    limited = desktop.col.decks.get_config(desktop.col.decks.add_config_returning_id("one", config))
+    limited["new"]["perDay"] = 1
+    desktop.col.decks.update_config(limited)
+    deck = desktop.col.decks.by_name("Memory::B")
+    deck["conf"] = limited["id"]
+    desktop.col.decks.save(deck)
+    desktop.sync(upload=True)
+    days = {}
+    for room in (4096, 5):
+        monkeypatch.setattr("anki_crosspoint_api.engine.MAX_CARDS", room)
+        days[room] = {c["id"]: c["day"] for c in read_cards(make_engine().build_cards())[1]}
+    assert second not in days[5]
+    assert days[5] == {card: days[4096][card] for card in days[5]}
+    assert days[5][other] == 0
+
+
+def test_a_new_card_left_out_buries_no_review(desktop, make_engine, monkeypatch):
+    config = set_limits(desktop, 2)
+    config["new"]["bury"] = config["rev"]["bury"] = True
+    desktop.col.decks.update_config(config)
+    for i in range(8):
+        desktop.add(str(i), deck="Memory::0")
+    new, review = add_pair(desktop)
+    desktop.col.set_deck([new], desktop.col.decks.id("Memory::A"))
+    desktop.col.set_deck([review], desktop.col.decks.id("Memory::B"))
+    desktop.col.sched.set_due_date([review], "5")
+    desktop.sync(upload=True)
+    buries = []
+    find = engine_module._siblings_it_buries
+    monkeypatch.setattr(
+        engine_module, "_siblings_it_buries", lambda *args: buries.append((args[1], find(*args))) or set()
+    )
+    monkeypatch.setattr(engine_module, "MAX_CARDS", 3)
+    cards = read_cards(make_engine().build_cards())[1]
+    assert new not in {c["id"] for c in cards}
+    assert [found for card, found in buries if card == new and review in found] == []
+    assert new in {card for card, _ in buries}
 
 
 def test_cards_for_subdecks_come_after_the_whole_week(desktop, make_engine, monkeypatch):

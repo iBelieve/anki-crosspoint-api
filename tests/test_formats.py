@@ -42,6 +42,12 @@ def test_hint_shown_is_counted_in_bytes():
     assert struct.unpack_from("<H", data, 64 + 68 + 18)[0] == len("“Fé".encode())
 
 
+def test_what_follows_a_miss_goes_behind_the_text():
+    data = f.write_card_file(card_file([DECK], [card(repeats=[(9, 70000), (2, 4)]), card()]))
+    offset = struct.unpack_from("<I", data, 44)[0]
+    assert data[offset + 64 + 68 + 2 * 96 :] == struct.pack("<16H", 9, 0xFFFF, 2, 4, *[0] * 12)
+
+
 def test_labels_keep_a_terminating_zero_and_whole_characters():
     data = f.write_card_file(card_file([DECK], [card(labels=["1234567890123", "123456789é€", "", "x"])]))
     assert struct.unpack_from("<12s12s", data, 64 + 68 + 48) == (b"12345678901\0", "123456789é".encode() + b"\0")

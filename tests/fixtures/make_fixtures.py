@@ -14,7 +14,7 @@ CARDS = f.CardFile(
     learn_ahead_secs=1200,
     decks=[
         f.Deck("Memory", None, 20, 200, 20, 200, [60, 600], [600]),
-        f.Deck("Verses", 0, 2, 100, 5, 150, [60, 600], [600]),
+        f.Deck("Verses", 0, 2, 100, 5, 150, [60, 600], [600], bury_reviews=True),
     ],
     cards=[
         f.Card(
@@ -29,6 +29,8 @@ CARDS = f.CardFile(
             hint_on_request=True,
             next=[-600, 9, 17, 31],
             labels=["10m", "9d", "17d", "1mo"],
+            suspended_by_again=True,
+            repeats=[(17, 31), (2, 4), (1, 2), (1, 2)],
         ),
         f.Card(
             card_id=1_600_000_000_456,

@@ -18,6 +18,7 @@ MAX_DECKS = 64
 MAX_CARDS = 4096
 MAX_TEXT_BYTES = 16384
 MAX_STEPS = 6
+REPEAT_MISSES = 4  # a card file tells what follows after 0 to 3 times Again
 NO_DECK = 0xFFFF
 
 KIND_NEW, KIND_LEARNING, KIND_REVIEW, KIND_RELEARNING = range(4)
@@ -26,10 +27,13 @@ FLAG_HINT_ON_REQUEST = 1
 FLAG_ANSWER_REPLACES_QUESTION = 2
 FLAG_FLAGGED = 4
 FLAG_MARKED = 8
+FLAG_SUSPENDED_BY_AGAIN = 16
+DECK_FLAG_BURY_NEW, DECK_FLAG_BURY_REVIEWS, DECK_FLAG_BURY_INTERDAY_LEARNING = 1, 2, 4
 
-_HEADER = struct.Struct("<4sHHIIIIIIIIBB22x")
+_HEADER = struct.Struct("<4sHHIIIIIIIIBB2xI16x")
 _DECK = struct.Struct("<IHHHHHHBBH6I6I")
 _CARD = struct.Struct("<qIHHHHHBBIBBH4i12s12s12s12s")
+_REPEATS = struct.Struct(f"<{2 * REPEAT_MISSES}H")
 _LOG_HEADER = struct.Struct("<4sHH8x")
 _ANSWER = struct.Struct("<qqIIB3xI")
 _CRC_OFFSET = 16
@@ -42,6 +46,7 @@ RECORD_FLAG_CARD, RECORD_UNFLAG_CARD, RECORD_MARK_NOTE, RECORD_UNMARK_NOTE = ran
 assert _HEADER.size == 64
 assert _DECK.size == 68
 assert _CARD.size == 96
+assert _REPEATS.size == 16
 assert _LOG_HEADER.size == 16
 assert _ANSWER.size == 32
 
@@ -60,6 +65,10 @@ class Deck:
     reviews_first_day: int
     learn_steps: Sequence[int]
     relearn_steps: Sequence[int]
+    # Which other cards of a note Anki buries for the day once one is answered.
+    bury_new: bool = False
+    bury_reviews: bool = False
+    bury_interday_learning: bool = False
 
 
 @dataclass(frozen=True)
@@ -81,6 +90,10 @@ class Card:
     note: int = 0  # the same for cards of one note
     flagged: bool = False
     marked: bool = False
+    suspended_by_again: bool = False  # as a leech
+    # Days until the card returns after Good and after Easy on its last step, for each
+    # number of times Again before it; 0 if unknown.
+    repeats: Sequence[tuple[int, int]] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -151,7 +164,9 @@ def write_card_file(content: CardFile) -> bytes:
             _u16(deck.reviews_first_day),
             min(len(deck.learn_steps), MAX_STEPS),
             min(len(deck.relearn_steps), MAX_STEPS),
-            0,
+            DECK_FLAG_BURY_NEW * deck.bury_new
+            | DECK_FLAG_BURY_REVIEWS * deck.bury_reviews
+            | DECK_FLAG_BURY_INTERDAY_LEARNING * deck.bury_interday_learning,
             *_steps(deck.learn_steps),
             *_steps(deck.relearn_steps),
         )
@@ -165,6 +180,7 @@ def write_card_file(content: CardFile) -> bytes:
         flags = FLAG_HINT_ON_REQUEST * card.hint_on_request
         flags |= FLAG_ANSWER_REPLACES_QUESTION * card.answer_replaces_question
         flags |= FLAG_FLAGGED * card.flagged | FLAG_MARKED * card.marked
+        flags |= FLAG_SUSPENDED_BY_AGAIN * card.suspended_by_again
         cards += _CARD.pack(
             card.card_id,
             len(text),
@@ -184,6 +200,11 @@ def write_card_file(content: CardFile) -> bytes:
         )
         text += question + answer + hint
 
+    repeats_offset = len(text)
+    for card in content.cards:
+        days = [_u16(value) for pair in card.repeats[:REPEAT_MISSES] for value in pair]
+        text += _REPEATS.pack(*days, *[0] * (2 * REPEAT_MISSES - len(days)))
+
     size = _HEADER.size + len(decks) + len(cards) + len(text)
     header = _HEADER.pack(
         b"CFC1",
@@ -199,6 +220,7 @@ def write_card_file(content: CardFile) -> bytes:
         len(text),
         content.day_count,
         FILE_FLAG_NEW_IGNORES_REVIEW_LIMIT * content.new_ignores_review_limit,
+        repeats_offset if content.cards else 0,
     )
     out = bytearray(header + decks + cards + text)
     struct.pack_into("<I", out, _CRC_OFFSET, zlib.crc32(out))
