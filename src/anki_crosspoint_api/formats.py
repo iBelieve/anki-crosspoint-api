@@ -27,6 +27,8 @@ FLAG_HINT_ON_REQUEST = 1
 FLAG_ANSWER_REPLACES_QUESTION = 2
 FLAG_FLAGGED = 4
 FLAG_MARKED = 8
+FLAG_SUSPENDED_BY_AGAIN = 16
+DECK_FLAG_BURY_NEW, DECK_FLAG_BURY_REVIEWS, DECK_FLAG_BURY_INTERDAY_LEARNING = 1, 2, 4
 
 _HEADER = struct.Struct("<4sHHIIIIIIIIBB2xI16x")
 _DECK = struct.Struct("<IHHHHHHBBH6I6I")
@@ -63,6 +65,10 @@ class Deck:
     reviews_first_day: int
     learn_steps: Sequence[int]
     relearn_steps: Sequence[int]
+    # Which other cards of a note Anki buries for the day once one is answered.
+    bury_new: bool = False
+    bury_reviews: bool = False
+    bury_interday_learning: bool = False
 
 
 @dataclass(frozen=True)
@@ -84,6 +90,7 @@ class Card:
     note: int = 0  # the same for cards of one note
     flagged: bool = False
     marked: bool = False
+    suspended_by_again: bool = False  # as a leech
     # Days until the card returns after Good and after Easy on its last step, for each
     # number of times Again before it; 0 if unknown.
     repeats: Sequence[tuple[int, int]] = ()
@@ -157,7 +164,9 @@ def write_card_file(content: CardFile) -> bytes:
             _u16(deck.reviews_first_day),
             min(len(deck.learn_steps), MAX_STEPS),
             min(len(deck.relearn_steps), MAX_STEPS),
-            0,
+            DECK_FLAG_BURY_NEW * deck.bury_new
+            | DECK_FLAG_BURY_REVIEWS * deck.bury_reviews
+            | DECK_FLAG_BURY_INTERDAY_LEARNING * deck.bury_interday_learning,
             *_steps(deck.learn_steps),
             *_steps(deck.relearn_steps),
         )
@@ -171,6 +180,7 @@ def write_card_file(content: CardFile) -> bytes:
         flags = FLAG_HINT_ON_REQUEST * card.hint_on_request
         flags |= FLAG_ANSWER_REPLACES_QUESTION * card.answer_replaces_question
         flags |= FLAG_FLAGGED * card.flagged | FLAG_MARKED * card.marked
+        flags |= FLAG_SUSPENDED_BY_AGAIN * card.suspended_by_again
         cards += _CARD.pack(
             card.card_id,
             len(text),

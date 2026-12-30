@@ -22,6 +22,7 @@ from anki import hooks
 from anki.cards import Card as AnkiCard
 from anki.cards import CardId
 from anki.consts import (
+    CARD_TYPE_NEW,
     CARD_TYPE_REV,
     MODEL_STD,
     QUEUE_TYPE_DAY_LEARN_RELEARN,
@@ -51,7 +52,6 @@ from .content import Content, render_layout, render_templates
 from .formats import (
     MAX_CARDS,
     MAX_DECKS,
-    MAX_STEPS,
     RECORD_BURY_CARD,
     RECORD_BURY_NOTE,
     RECORD_FLAG_CARD,
@@ -706,6 +706,9 @@ class Engine:
         card = col.get_card(CardId(card_id))
         content = self._content(card)
         chosen.queues.setdefault(card_id, card.queue)
+        config = col.decks.config_dict_for_deck_id(card.did)
+        steps_left = len(config["new"]["delays"]) if card.type == CARD_TYPE_NEW else card.left % 1000
+        leech, repeats = self._outlook(col, card, states, steps_left)
         return Card(
             card_id=card_id,
             deck=chosen.deck_index[card.did],
@@ -725,17 +728,20 @@ class Engine:
             note=chosen.notes.setdefault(card.nid, len(chosen.notes)) & 0xFFFF,
             flagged=card.user_flag() != 0,
             marked=card.note().has_tag(MARKED_TAG),
-            repeats=self._repeats(col, card_id, states),
+            suspended_by_again=leech,
+            repeats=repeats,
         )
 
-    def _repeats(self, col: Collection, card_id: int, states: SchedulingStates) -> list[tuple[int, int]]:
-        """Tries the coming answers on this copy, and takes them back. The reader has
-        the steps, but cannot tell the days that follow them."""
+    def _outlook(
+        self, col: Collection, card: AnkiCard, states: SchedulingStates, steps_left: int
+    ) -> tuple[bool, list[tuple[int, int]]]:
+        """What the reader cannot work out: whether Again makes Anki suspend the card as
+        a leech, and Card.repeats. Tries the coming answers on this copy."""
 
         def answer(rating: int) -> SchedulingStates:
             col._backend.answer_card(
                 CardAnswer(
-                    card_id=card_id,
+                    card_id=card.id,
                     current_state=states.current,
                     new_state=_next_states(states)[rating - 1],
                     rating=CardAnswer.Rating.ValueType(rating - 1),
@@ -743,32 +749,35 @@ class Engine:
                     milliseconds_taken=0,
                 )
             )
-            return col._backend.get_scheduling_states(card_id)
+            return col._backend.get_scheduling_states(card.id)
 
+        first = states
         repeats: list[tuple[int, int]] = []
-        # With a study queue, Anki accepts only the card on top. This drops the queue.
-        _db(col).execute("update cards set id = id where 0")
-        misses = steps = 0
         try:
-            while True:
-                missed = states
-                while _interval(states.good) < 0 and steps < MAX_STEPS:
-                    states = answer(3)
-                    steps += 1
-                repeats.append((max(0, _interval(states.good)), max(0, _interval(states.easy))))
-                while steps:
-                    col.undo()
-                    steps -= 1
-                states = missed
-                if len(repeats) == REPEAT_MISSES or _interval(states.again) >= 0:
-                    break
-                states = answer(1)
-                misses += 1
+            for misses in range(REPEAT_MISSES):
+                # Rolling back is much faster than undoing, and drops Anki's caches as well.
+                col._backend.db_begin()
+                try:
+                    # With a study queue, Anki accepts only the card on top. This drops the queue.
+                    _db(col).execute("update cards set id = id where 0")
+                    for _ in range(misses):
+                        states = answer(1)
+                    if misses:
+                        now = col.get_card(card.id)
+                        if now.queue == QUEUE_TYPE_SUSPENDED:
+                            return True, repeats
+                        if now.queue == QUEUE_TYPE_REV:
+                            break  # there are no steps
+                        steps_left = now.left % 1000
+                    for _ in range(steps_left - 1):
+                        states = answer(3)
+                    repeats.append((max(0, _interval(states.good)), max(0, _interval(states.easy))))
+                finally:
+                    col._backend.db_rollback()
+                    states = first
         except DBError:
-            log.warning("card %d: cannot tell what follows a miss; another card of its note is damaged", card_id)
-        for _ in range(misses + steps):
-            col.undo()
-        return repeats
+            log.warning("card %d: cannot tell what follows a miss; another card of its note is damaged", card.id)
+        return False, repeats
 
     def _content(self, card: AnkiCard) -> Content:
         note_type, template = str(card.note_type()["name"]), str(card.template()["name"])
@@ -844,6 +853,9 @@ class Engine:
             reviews_first_day=max(0, reviews_first_day - done_reviews),
             learn_steps=[round(minutes * 60) for minutes in config.learn_steps],
             relearn_steps=[round(minutes * 60) for minutes in config.relearn_steps],
+            bury_new=config.bury_new,
+            bury_reviews=config.bury_reviews,
+            bury_interday_learning=config.bury_interday_learning,
         )
 
 

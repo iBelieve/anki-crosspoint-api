@@ -178,8 +178,58 @@ def test_trying_the_coming_answers_changes_nothing_else(desktop, make_engine, mo
     desktop.sync(upload=True)
     data = make_engine().build_cards()
     assert any(pair[0] for row in read_repeats(data).values() for pair in row)
-    monkeypatch.setattr(Engine, "_repeats", lambda *_: [])
+    monkeypatch.setattr(Engine, "_outlook", lambda *_: (False, []))
     assert read_cards(make_engine().build_cards()) == read_cards(data)
+
+
+@pytest.mark.parametrize("suspends", [True, False])
+def test_the_reader_learns_which_miss_makes_a_leech(desktop, make_engine, suspends):
+    config = set_limits(desktop, 20)
+    config["lapse"]["leechFails"], config["lapse"]["leechAction"] = 4, 0 if suspends else 1
+    desktop.col.decks.update_config(config)
+    leech, other = review_card(desktop, "l", days_ago=60), review_card(desktop, "o", days_ago=60)
+    desktop.col.db.execute("update cards set lapses = 3 where id = ?", leech)
+    desktop.sync(upload=True)
+    data = make_engine().build_cards()
+    flags = {card["id"]: card["flags"] & f.FLAG_SUSPENDED_BY_AGAIN for card in read_cards(data)[1]}
+    assert flags == {leech: f.FLAG_SUSPENDED_BY_AGAIN * suspends, other: 0}
+    assert (read_repeats(data)[leech][1] == (0, 0)) == suspends
+    make_engine().replay_answers([answer(leech, 1, just_now(desktop))])
+    desktop.sync()
+    assert (desktop.schedule(leech)[1] == -1) == suspends
+
+
+@pytest.mark.parametrize("steps", [[], [10.0]])
+def test_an_interval_after_the_steps_can_be_unknown(desktop, make_engine, steps):
+    """Without steps left, FSRS can bring a card back on the same day."""
+    config = set_limits(desktop, 20)
+    config["new"]["delays"] = steps
+    desktop.col.decks.update_config(config)
+    desktop.col.set_config("fsrsShortTermWithStepsEnabled", True)
+    card = desktop.add("a", days_ago=3)
+    desktop.sync(upload=True)
+    data = make_engine().build_cards()
+    after_good = read_cards(data)[1][0]["next"][2]
+    assert read_repeats(data)[card][0][0] == max(0, after_good)
+
+
+def test_a_damaged_sibling_only_hides_the_days(desktop, make_engine, caplog):
+    """The first answer does not touch it, but the next one, on a learning card, would bury it."""
+    config = set_limits(desktop, 20)
+    config["new"]["bury"], config["rev"]["bury"] = False, True
+    desktop.col.decks.update_config(config)
+    first, second = add_pair(desktop)
+    desktop.col.set_deck([second], desktop.col.decks.id("Other"))
+    desktop.col.sched.set_due_date([second], "0")
+    desktop.sync(upload=True)
+    engine = make_engine()
+    engine.build_cards()
+    with sqlite3.connect(engine._path) as db:
+        db.execute("update cards set ivl = -5 where id = ?", (second,))
+    data = engine.build_cards()
+    assert "cannot tell what follows a miss" in caplog.text
+    assert list(read_repeats(data)) == [first]
+    assert read_repeats(data)[first][2:] == [(0, 0), (0, 0)]
 
 
 # Answers
