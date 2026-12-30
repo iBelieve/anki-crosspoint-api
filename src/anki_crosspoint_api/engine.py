@@ -775,8 +775,8 @@ class Engine:
                 finally:
                     col._backend.db_rollback()
                     states = first
-        except DBError:
-            log.warning("card %d: cannot tell what follows a miss; another card of its note is damaged", card.id)
+        except (DBError, InvalidInput, NotFoundError) as error:
+            log.warning("card %d: cannot tell what follows a miss: %s", card.id, error)
         return False, repeats
 
     def _content(self, card: AnkiCard) -> Content:

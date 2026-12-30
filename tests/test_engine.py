@@ -5,6 +5,7 @@ import sqlite3
 import struct
 import time
 from types import SimpleNamespace
+from unittest.mock import ANY
 
 import pytest
 from anki.collection import Collection
@@ -180,6 +181,17 @@ def test_trying_the_coming_answers_changes_nothing_else(desktop, make_engine, mo
     assert any(pair[0] for row in read_repeats(data).values() for pair in row)
     monkeypatch.setattr(Engine, "_outlook", lambda *_: (False, []))
     assert read_cards(make_engine().build_cards()) == read_cards(data)
+
+
+def test_a_refused_trial_answer_only_hides_the_days(desktop, make_engine, monkeypatch):
+    card = review_card(desktop, "r", days_ago=60)
+    desktop.sync(upload=True)
+
+    def refuse(*_):
+        raise InvalidInput("card was modified", None, None, None)
+
+    monkeypatch.setattr("anki._backend.RustBackend.answer_card", refuse)
+    assert read_repeats(make_engine().build_cards()) == {card: [ANY] + [(0, 0)] * 3}
 
 
 @pytest.mark.parametrize("suspends", [True, False])
