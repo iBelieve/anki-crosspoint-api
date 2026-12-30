@@ -51,6 +51,7 @@ from .content import Content, render_layout, render_templates
 from .formats import (
     MAX_CARDS,
     MAX_DECKS,
+    MAX_STEPS,
     RECORD_BURY_CARD,
     RECORD_BURY_NOTE,
     RECORD_FLAG_CARD,
@@ -60,6 +61,7 @@ from .formats import (
     RECORD_SUSPEND_NOTE,
     RECORD_UNFLAG_CARD,
     RECORD_UNMARK_NOTE,
+    REPEAT_MISSES,
     Answer,
     Card,
     CardFile,
@@ -723,7 +725,50 @@ class Engine:
             note=chosen.notes.setdefault(card.nid, len(chosen.notes)) & 0xFFFF,
             flagged=card.user_flag() != 0,
             marked=card.note().has_tag(MARKED_TAG),
+            repeats=self._repeats(col, card_id, states),
         )
+
+    def _repeats(self, col: Collection, card_id: int, states: SchedulingStates) -> list[tuple[int, int]]:
+        """Tries the coming answers on this copy, and takes them back. The reader has
+        the steps, but cannot tell the days that follow them."""
+
+        def answer(rating: int) -> SchedulingStates:
+            col._backend.answer_card(
+                CardAnswer(
+                    card_id=card_id,
+                    current_state=states.current,
+                    new_state=_next_states(states)[rating - 1],
+                    rating=CardAnswer.Rating.ValueType(rating - 1),
+                    answered_at_millis=int(time.time() * 1000),
+                    milliseconds_taken=0,
+                )
+            )
+            return col._backend.get_scheduling_states(card_id)
+
+        repeats: list[tuple[int, int]] = []
+        # With a study queue, Anki accepts only the card on top. This drops the queue.
+        _db(col).execute("update cards set id = id where 0")
+        misses = steps = 0
+        try:
+            while True:
+                missed = states
+                while _interval(states.good) < 0 and steps < MAX_STEPS:
+                    states = answer(3)
+                    steps += 1
+                repeats.append((max(0, _interval(states.good)), max(0, _interval(states.easy))))
+                while steps:
+                    col.undo()
+                    steps -= 1
+                states = missed
+                if len(repeats) == REPEAT_MISSES or _interval(states.again) >= 0:
+                    break
+                states = answer(1)
+                misses += 1
+        except DBError:
+            log.warning("card %d: cannot tell what follows a miss; another card of its note is damaged", card_id)
+        for _ in range(misses + steps):
+            col.undo()
+        return repeats
 
     def _content(self, card: AnkiCard) -> Content:
         note_type, template = str(card.note_type()["name"]), str(card.template()["name"])

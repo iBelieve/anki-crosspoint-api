@@ -128,6 +128,60 @@ def read_cards(data):
     return decks, cards
 
 
+def read_repeats(data):
+    """By card id: the days after Good and Easy, for 0 to 3 times Again before."""
+    deck_count, card_count, offset = *struct.unpack_from("<HI", data, 6), *struct.unpack_from("<I", data, 44)
+    cards_at = 64 + 68 * deck_count
+    table = struct.iter_unpack("<8H", data[cards_at + 96 * card_count + offset :])
+    ids = [CARD.unpack_from(data, cards_at + 96 * i)[0] for i in range(card_count)]
+    return {card_id: list(zip(row[::2], row[1::2], strict=True)) for card_id, row in zip(ids, table, strict=True)}
+
+
+@pytest.mark.parametrize("fsrs", [True, False])
+@pytest.mark.parametrize("kind", ["review", "new"])
+def test_the_days_after_a_miss_are_those_of_anki(desktop, make_engine, clock, kind, fsrs):
+    col = desktop.col
+    col.set_config("fsrs", fsrs)
+    cards = [
+        review_card(desktop, str(i), days_ago=60) if kind == "review" else desktop.add(str(i), days_ago=3)
+        for i in range(4)
+    ]
+    desktop.sync(upload=True)
+    repeats = read_repeats(make_engine().build_cards())
+    # The learning steps are 1 and 10 minutes, and there is one of 10 minutes after a miss.
+    goods = 0 if kind == "review" else 1
+    start = day_start(desktop) + 3600
+    for misses, card in enumerate(cards):
+        for i in range(misses):
+            desktop.answer(card, 1, start + i * 660)
+        for i in range(goods):
+            desktop.answer(card, 3, start + (misses + i) * 660)
+        with clock.at(start + 3000):
+            states = col._backend.get_scheduling_states(card)
+        shown = states.good.normal.review.scheduled_days, states.easy.normal.review.scheduled_days
+        assert shown[0] > 0
+        assert repeats[card][misses] == shown
+
+
+def test_trying_the_coming_answers_changes_nothing_else(desktop, make_engine, monkeypatch):
+    col = desktop.col
+    set_limits(desktop, 3, reviews=4)
+    config = col.decks.config_dict_for_deck_id(col.decks.id("Memory"))
+    config["new"]["bury"] = config["rev"]["bury"] = True
+    config["lapse"]["leechFails"] = 1
+    col.decks.update_config(config)
+    for i in range(8):
+        review_card(desktop, f"r{i}")
+        note = col.new_note(col.models.by_name("Basic (and reversed card)"))
+        note["Front"], note["Back"] = f"text {i}", f"reference {i}"
+        col.add_note(note, col.decks.id("Memory::Verses"))
+    desktop.sync(upload=True)
+    data = make_engine().build_cards()
+    assert any(pair[0] for row in read_repeats(data).values() for pair in row)
+    monkeypatch.setattr(Engine, "_repeats", lambda *_: [])
+    assert read_cards(make_engine().build_cards()) == read_cards(data)
+
+
 # Answers
 
 

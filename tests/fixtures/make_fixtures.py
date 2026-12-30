@@ -29,6 +29,7 @@ CARDS = f.CardFile(
             hint_on_request=True,
             next=[-600, 9, 17, 31],
             labels=["10m", "9d", "17d", "1mo"],
+            repeats=[(17, 31), (2, 4), (1, 2), (1, 2)],
         ),
         f.Card(
             card_id=1_600_000_000_456,
