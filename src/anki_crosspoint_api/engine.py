@@ -575,6 +575,7 @@ class Engine:
         unchanged = Path(shutil.copy(path, path.with_name("subdecks.anki2")))
 
         chosen = _ChosenCards({}, deck_index)
+        left_out = 0
         with self._open(path) as col:
             learn_ahead_secs = col.get_preferences().scheduling.learn_ahead_secs
             new_ignores_review_limit = bool(col.get_config("newCardsIgnoreReviewLimit", False))
@@ -587,7 +588,10 @@ class Engine:
                     if day == 0:
                         found |= self._later_today(col, root, found)
                 for card_id, states in found.items():
-                    chosen.cards[card_id] = self._card(col, card_id, states, day, day_start, chosen)
+                    if len(chosen.cards) < MAX_CARDS:
+                        chosen.cards[card_id] = self._card(col, card_id, states, day, day_start, chosen)
+                    else:
+                        left_out += 1
                 _suspend(col, found)
         subdecks = [DeckId(i) for i in deck_index if i not in roots]
         if subdecks and not limits_from_top:
@@ -595,10 +599,9 @@ class Engine:
                 self._add_cards_of_subdecks(col, subdecks, chosen, first_day_start, now)
 
         cards = list(chosen.cards.values())
-        if len(cards) > MAX_CARDS:
-            log.warning("leaving out %d cards over the limit", len(cards) - MAX_CARDS)
+        if left_out:
+            log.warning("leaving out %d cards over the limit", left_out)
         log.info("card file: %d cards", len(cards))
-        cards = cards[:MAX_CARDS]
         # Only if needed: the reader finds the deck being studied by its number.
         if len(decks) > MAX_DECKS:
             decks, cards = _without_unused_decks(decks, cards)

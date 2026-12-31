@@ -1383,6 +1383,20 @@ def test_limits_from_the_top_hold_for_subdecks_too(desktop, make_engine):
     assert sum(c["day"] == 0 for c in cards) == 2
 
 
+def test_cards_over_the_limit_are_left_out_untried(desktop, make_engine, monkeypatch):
+    monkeypatch.setattr("anki_crosspoint_api.engine.MAX_CARDS", 5)
+    tried = []
+    repeats = Engine._repeats
+    monkeypatch.setattr(Engine, "_repeats", lambda *args: tried.append(1) or repeats(*args))
+    set_limits(desktop, 3)
+    for i in range(9):
+        desktop.add(str(i), days_ago=3)
+    desktop.sync(upload=True)
+    _, cards = read_cards(make_engine().build_cards())
+    assert [c["day"] for c in cards] == [0, 0, 0, 1, 1]
+    assert len(tried) == 5
+
+
 def test_cards_for_subdecks_come_after_the_whole_week(desktop, make_engine, monkeypatch):
     monkeypatch.setattr("anki_crosspoint_api.engine.MAX_CARDS", 20)
     set_limits(desktop, 2)
