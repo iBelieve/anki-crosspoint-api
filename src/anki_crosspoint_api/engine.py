@@ -39,6 +39,7 @@ from anki.consts import (
     REVLOG_REV,
 )
 from anki.dbproxy import DBProxy
+from anki.deck_config_pb2 import DeckConfig, DeckConfigsForUpdate
 from anki.decks import DeckDict, DeckId
 from anki.errors import DBError, InvalidInput, NotFoundError
 from anki.latex import on_card_did_render
@@ -111,6 +112,12 @@ class _ChosenCards:
     deck_index: dict[int, int]  # deck id to its place in the file
     notes: dict[int, int] = field(default_factory=dict)  # note id to a small number
     queues: dict[int, int] = field(default_factory=dict)  # card id to its queue when it was chosen
+    options: dict[int, DeckConfig.Config] = field(default_factory=dict)  # by deck id
+
+    def options_of(self, col: Collection, deck_id: DeckId) -> DeckConfig.Config:
+        if deck_id not in self.options:
+            self.options[deck_id] = _options(col.decks.get_deck_configs_for_update(deck_id))
+        return self.options[deck_id]
 
 
 class Engine:
@@ -708,12 +715,11 @@ class Engine:
         card = col.get_card(CardId(card_id))
         content = self._content(card)
         chosen.queues.setdefault(card_id, card.queue)
-        config = col.decks.config_dict_for_deck_id(card.did)
-        steps = config["new" if card.type in (CARD_TYPE_NEW, CARD_TYPE_LRN) else "lapse"]["delays"]
-        leech, repeats = self._outlook(
-            col, card, states, len(steps) if card.type == CARD_TYPE_NEW else card.left % 1000
-        )
-        # The trial answers all come at once, and the reader knows only so many steps.
+        options = chosen.options_of(col, card.did)
+        again = states.again.normal  # a review at once if there are no relearning steps
+        steps = options.learn_steps if card.type in (CARD_TYPE_NEW, CARD_TYPE_LRN) else options.relearn_steps
+        repeats = self._repeats(col, card, states, len(steps) if card.type == CARD_TYPE_NEW else card.left % 1000)
+        # The trial answers all come on one day, and the reader knows only so many steps.
         if len(steps) > MAX_STEPS or any(minutes * 60 >= SECONDS_PER_DAY for minutes in steps):
             repeats = []
         return Card(
@@ -735,15 +741,15 @@ class Engine:
             note=chosen.notes.setdefault(card.nid, len(chosen.notes)) & 0xFFFF,
             flagged=card.user_flag() != 0,
             marked=card.note().has_tag(MARKED_TAG),
-            suspended_by_again=leech,
+            suspended_by_again=(again.review.leeched or again.relearning.review.leeched)
+            and options.leech_action == DeckConfig.Config.LEECH_ACTION_SUSPEND,
             repeats=repeats,
         )
 
-    def _outlook(
+    def _repeats(
         self, col: Collection, card: AnkiCard, states: SchedulingStates, steps_left: int
-    ) -> tuple[bool, list[tuple[int, int]]]:
-        """What the reader cannot work out: whether Again makes Anki suspend the card as
-        a leech, and Card.repeats. Tries the coming answers on this copy."""
+    ) -> list[tuple[int, int]]:
+        """Card.repeats, which the reader cannot work out. Tries the coming answers on this copy."""
 
         def answer(rating: int) -> SchedulingStates:
             col._backend.answer_card(
@@ -771,10 +777,8 @@ class Engine:
                         states = answer(1)
                     if misses:
                         now = col.get_card(card.id)
-                        if now.queue == QUEUE_TYPE_SUSPENDED:
-                            return True, repeats
-                        if now.queue == QUEUE_TYPE_REV:
-                            break  # there are no steps
+                        if now.queue in (QUEUE_TYPE_SUSPENDED, QUEUE_TYPE_REV):
+                            break  # a leech, or there are no steps
                         steps_left = now.left % 1000
                     for _ in range(steps_left - 1):
                         if _interval(states.good) >= 0:
@@ -786,7 +790,7 @@ class Engine:
                     states = first
         except (DBError, InvalidInput, NotFoundError) as error:
             log.warning("card %d: cannot tell what follows a miss: %s", card.id, error)
-        return False, repeats
+        return repeats
 
     def _content(self, card: AnkiCard) -> Content:
         note_type, template = str(card.note_type()["name"]), str(card.template()["name"])
@@ -837,9 +841,7 @@ class Engine:
     def _deck(self, col: Collection, deck_id: DeckId, name: str, parent: int | None) -> Deck:
         update = col.decks.get_deck_configs_for_update(deck_id)
         current = update.current_deck
-        # A deck can name options that are gone; Anki then uses the defaults.
-        options = {c.config.id: c.config.config for c in update.all_config}
-        config = options.get(current.config_id, update.defaults.config)
+        config = _options(update)
         limits = current.limits
         new = limits.new if limits.HasField("new") else config.new_per_day
         reviews = limits.review if limits.HasField("review") else config.reviews_per_day
@@ -886,16 +888,22 @@ def _bury(col: Collection, card_ids: Iterable[int]) -> None:
         col.sched.bury_cards(ids, manual=False)
 
 
+def _options(update: DeckConfigsForUpdate) -> DeckConfig.Config:
+    """A deck can name options that are gone; Anki then uses the defaults."""
+    options: dict[int, DeckConfig.Config] = {c.config.id: c.config.config for c in update.all_config}
+    return options.get(update.current_deck.config_id, update.defaults.config)
+
+
 def _siblings_it_buries(col: Collection, card_id: int, chosen: _ChosenCards) -> set[int]:
     """What Anki buries once this card is answered, in the listed decks."""
     card = col.get_card(CardId(card_id))
-    config = col.decks.config_dict_for_deck_id(card.did)
+    options = chosen.options_of(col, card.did)
     # In the order in which Anki brings cards. One never buries a kind before its own.
     kinds = (
         (QUEUE_TYPE_LRN, False),
-        (QUEUE_TYPE_DAY_LEARN_RELEARN, config.get("buryInterdayLearning", False)),
-        (QUEUE_TYPE_REV, config["rev"]["bury"]),
-        (QUEUE_TYPE_NEW, config["new"]["bury"]),
+        (QUEUE_TYPE_DAY_LEARN_RELEARN, options.bury_interday_learning),
+        (QUEUE_TYPE_REV, options.bury_reviews),
+        (QUEUE_TYPE_NEW, options.bury_new),
     )
     order = [int(queue) for queue, _ in kinds]
     queue = chosen.queues.get(card_id, card.queue)

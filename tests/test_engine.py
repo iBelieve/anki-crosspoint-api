@@ -179,7 +179,7 @@ def test_trying_the_coming_answers_changes_nothing_else(desktop, make_engine, mo
     desktop.sync(upload=True)
     data = make_engine().build_cards()
     assert any(pair[0] for row in read_repeats(data).values() for pair in row)
-    monkeypatch.setattr(Engine, "_outlook", lambda *_: (False, []))
+    monkeypatch.setattr(Engine, "_repeats", lambda *_: [])
     assert read_cards(make_engine().build_cards()) == read_cards(data)
 
 
@@ -206,6 +206,24 @@ def test_steps_taken_away_since_are_not_tried(desktop, make_engine):
     after_good = {card["id"]: card["next"][2] for card in read_cards(data)[1]}
     assert after_good[cards[0]] > 0
     assert read_repeats(data)[cards[0]][0][0] == after_good[cards[0]]
+
+
+@pytest.mark.parametrize("steps", [[10.0], []])
+def test_a_leech_is_told_beside_a_damaged_sibling(desktop, make_engine, steps):
+    config = set_limits(desktop, 20)
+    config["lapse"]["delays"] = steps
+    config["rev"]["bury"], config["lapse"]["leechFails"], config["lapse"]["leechAction"] = True, 4, 0
+    desktop.col.decks.update_config(config)
+    first, second = add_pair(desktop)
+    desktop.col.set_deck([second], desktop.col.decks.id("Other"))
+    desktop.col.sched.set_due_date([first, second], "0")
+    desktop.col.db.execute("update cards set lapses = 3 where id = ?", first)
+    desktop.sync(upload=True)
+    engine = make_engine()
+    engine.build_cards()
+    with sqlite3.connect(engine._path) as db:
+        db.execute("update cards set ivl = -5 where id = ?", (second,))
+    assert [card["flags"] for card in read_cards(engine.build_cards())[1]] == [f.FLAG_SUSPENDED_BY_AGAIN]
 
 
 def test_a_refused_trial_answer_only_hides_the_days(desktop, make_engine, monkeypatch):
@@ -867,6 +885,18 @@ def test_a_deck_with_missing_options_uses_the_defaults(desktop, make_engine):
     desktop.col.decks.update_dict(deck)
     desktop.sync(upload=True)
     assert len(read_cards(make_engine().build_cards())[1]) == 1
+
+
+def test_the_defaults_for_missing_options_also_hold_after_a_miss(desktop, make_engine):
+    config = set_limits(desktop, 20)
+    config["new"]["delays"] = [1440.0]  # Anki's own defaults have 1 and 10 minutes
+    desktop.col.decks.update_config(config)
+    card = desktop.add("a", days_ago=3)
+    deck = desktop.col.decks.get(desktop.col.decks.id("Memory::Verses"))
+    deck["conf"] = 12345
+    desktop.col.decks.update_dict(deck)
+    desktop.sync(upload=True)
+    assert all(good > 0 and easy > 0 for good, easy in read_repeats(make_engine().build_cards())[card])
 
 
 def test_a_fast_clock_with_answers_to_several_cards(desktop, make_engine):
