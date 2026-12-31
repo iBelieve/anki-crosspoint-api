@@ -38,7 +38,7 @@ def sync_url(tmp_path):
     server = subprocess.Popen([sys.executable, "-m", "anki.syncserver"], env=env)
     url = f"http://127.0.0.1:{port}/"
     try:
-        for _ in range(100):
+        for _ in range(600):  # a busy CI machine can take many seconds
             try:
                 urllib.request.urlopen(f"{url}health", timeout=1).close()
                 break
