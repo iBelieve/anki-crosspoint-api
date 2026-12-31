@@ -13,6 +13,7 @@ from anki.errors import DBError, InvalidInput
 from anki.sync_pb2 import SyncCollectionResponse
 from conftest import PASSWORD, USER
 
+from anki_crosspoint_api import engine as engine_module
 from anki_crosspoint_api import formats as f
 from anki_crosspoint_api.config import CardLayout, Config, HintRule, SyncServer
 from anki_crosspoint_api.engine import Engine, EngineError, _next_states
@@ -1421,6 +1422,29 @@ def test_a_card_left_out_still_counts_for_the_subdecks(desktop, make_engine, mon
     assert second not in days[5]
     assert days[5] == {card: days[4096][card] for card in days[5]}
     assert days[5][other] == 0
+
+
+def test_a_new_card_left_out_buries_no_review(desktop, make_engine, monkeypatch):
+    config = set_limits(desktop, 2)
+    config["new"]["bury"] = config["rev"]["bury"] = True
+    desktop.col.decks.update_config(config)
+    for i in range(8):
+        desktop.add(str(i), deck="Memory::0")
+    new, review = add_pair(desktop)
+    desktop.col.set_deck([new], desktop.col.decks.id("Memory::A"))
+    desktop.col.set_deck([review], desktop.col.decks.id("Memory::B"))
+    desktop.col.sched.set_due_date([review], "5")
+    desktop.sync(upload=True)
+    buries = []
+    find = engine_module._siblings_it_buries
+    monkeypatch.setattr(
+        engine_module, "_siblings_it_buries", lambda *args: buries.append((args[1], find(*args))) or set()
+    )
+    monkeypatch.setattr(engine_module, "MAX_CARDS", 3)
+    cards = read_cards(make_engine().build_cards())[1]
+    assert new not in {c["id"] for c in cards}
+    assert [found for card, found in buries if card == new and review in found] == []
+    assert new in {card for card, _ in buries}
 
 
 def test_cards_for_subdecks_come_after_the_whole_week(desktop, make_engine, monkeypatch):

@@ -589,6 +589,7 @@ class Engine:
                         found |= self._later_today(col, root, found)
                 for card_id, states in found.items():
                     days[card_id] = day
+                    chosen.queues[card_id] = col.get_card(CardId(card_id)).queue
                     if len(chosen.cards) < MAX_CARDS:
                         chosen.cards[card_id] = self._card(col, card_id, states, day, day_start, chosen)
                 _suspend(col, found)
