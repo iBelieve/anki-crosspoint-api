@@ -1397,6 +1397,32 @@ def test_cards_over_the_limit_are_left_out_untried(desktop, make_engine, monkeyp
     assert len(tried) == 5
 
 
+def test_a_card_left_out_still_counts_for_the_subdecks(desktop, make_engine, monkeypatch):
+    config = set_limits(desktop, 3)
+    config["new"]["bury"] = True
+    desktop.col.decks.update_config(config)
+    for name in "012":
+        desktop.add(name, deck="Memory::A")
+    first, second = add_pair(desktop)
+    desktop.col.set_deck([first], desktop.col.decks.id("Memory::A"))
+    desktop.col.set_deck([second], desktop.col.decks.id("Memory::B"))
+    other = desktop.add("y", deck="Memory::B")
+    limited = desktop.col.decks.get_config(desktop.col.decks.add_config_returning_id("one", config))
+    limited["new"]["perDay"] = 1
+    desktop.col.decks.update_config(limited)
+    deck = desktop.col.decks.by_name("Memory::B")
+    deck["conf"] = limited["id"]
+    desktop.col.decks.save(deck)
+    desktop.sync(upload=True)
+    days = {}
+    for room in (4096, 5):
+        monkeypatch.setattr("anki_crosspoint_api.engine.MAX_CARDS", room)
+        days[room] = {c["id"]: c["day"] for c in read_cards(make_engine().build_cards())[1]}
+    assert second not in days[5]
+    assert days[5] == {card: days[4096][card] for card in days[5]}
+    assert days[5][other] == 0
+
+
 def test_cards_for_subdecks_come_after_the_whole_week(desktop, make_engine, monkeypatch):
     monkeypatch.setattr("anki_crosspoint_api.engine.MAX_CARDS", 20)
     set_limits(desktop, 2)

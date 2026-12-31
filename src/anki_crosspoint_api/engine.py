@@ -575,7 +575,7 @@ class Engine:
         unchanged = Path(shutil.copy(path, path.with_name("subdecks.anki2")))
 
         chosen = _ChosenCards({}, deck_index)
-        left_out = 0
+        days: dict[int, int] = {}  # of all cards found, also those that the file has no room for
         with self._open(path) as col:
             learn_ahead_secs = col.get_preferences().scheduling.learn_ahead_secs
             new_ignores_review_limit = bool(col.get_config("newCardsIgnoreReviewLimit", False))
@@ -588,19 +588,18 @@ class Engine:
                     if day == 0:
                         found |= self._later_today(col, root, found)
                 for card_id, states in found.items():
+                    days[card_id] = day
                     if len(chosen.cards) < MAX_CARDS:
                         chosen.cards[card_id] = self._card(col, card_id, states, day, day_start, chosen)
-                    else:
-                        left_out += 1
                 _suspend(col, found)
         subdecks = [DeckId(i) for i in deck_index if i not in roots]
         if subdecks and not limits_from_top:
             with self._open(unchanged) as col:
-                self._add_cards_of_subdecks(col, subdecks, chosen, first_day_start, now)
+                self._add_cards_of_subdecks(col, subdecks, chosen, days, first_day_start, now)
 
         cards = list(chosen.cards.values())
-        if left_out:
-            log.warning("leaving out %d cards over the limit", left_out)
+        if len(days) > MAX_CARDS:
+            log.warning("leaving out %d cards over the limit", len(days) - MAX_CARDS)
         log.info("card file: %d cards", len(cards))
         # Only if needed: the reader finds the deck being studied by its number.
         if len(decks) > MAX_DECKS:
@@ -628,25 +627,30 @@ class Engine:
                 yield day, day_start
 
     def _add_cards_of_subdecks(
-        self, col: Collection, subdecks: Sequence[DeckId], chosen: _ChosenCards, first_day_start: int, now: float
+        self,
+        col: Collection,
+        subdecks: Sequence[DeckId],
+        chosen: _ChosenCards,
+        above: dict[int, int],
+        first_day_start: int,
+        now: float,
     ) -> None:
         """Adds the cards that a deck shows when it is opened on its own, within its own
-        limits, but that the deck above it has no room for that day.
+        limits, but that the deck above it has no room for that day. `above` has the day
+        of each card of that one.
 
         They go after all cards of that one, so that the reader does not count them for
         it. One that it shows on a later day only gets the earlier day."""
-        above = dict(chosen.cards)
         taken: set[int] = set()
         for day, day_start in self._each_day(col, first_day_start, now):
-            seen = [card_id for card_id, card in above.items() if card.day == day and card_id not in taken]
+            seen = [card_id for card_id, shown in above.items() if shown == day and card_id not in taken]
             # Not a sibling that the deck above shows on the day after the card that buries
             # it: with room left, that deck would then show both on the same day.
             buried: set[int] = set()
-            for card_id, card in above.items():
-                if card.day >= day:
+            for card_id, shown in above.items():
+                if shown >= day:
                     for sibling in _siblings_it_buries(col, card_id, chosen):
-                        shown = above.get(sibling)
-                        if card.day == day or (shown and shown.day == card.day + 1):
+                        if shown == day or above.get(sibling) == shown + 1:
                             buried.add(sibling)
             _bury(col, buried.difference(seen))
             for deck_id in subdecks:
